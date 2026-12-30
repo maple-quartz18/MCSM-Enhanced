@@ -63,6 +63,9 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 // Host descriptors are stored as fd + 1 (FD_HANDLE) so valid POSIX fd 0 (e.g. when stdin is closed) encodes non-zero (0x10) and stays distinct from the null handle 0.
 #define FH_OUT(h) ((uint64_t)(h) << 4)
 #define FH_IN(h) ((uint64_t)(h) >> 4)
+#ifdef DM_MAC_METAL_IO
+#include "romfs_metal_io.h"
+#endif
 #define MAX_HOST_FD 65536
 #define FD_HANDLE(fd) ((uint64_t)(fd) + 1)
 static inline int fh_fd(uint64_t h) {
@@ -71,6 +74,9 @@ static inline int fh_fd(uint64_t h) {
 }
 typedef struct {
     char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
+#ifdef DM_MAC_METAL_IO
+    void *io_cache;
+#endif
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
     int ro, immutable;
     int releasable;                  // save data, add-on content and cache storage release their names at Unmount
@@ -315,6 +321,11 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         if (stat(dir, &ist) || !(S_ISDIR(ist.st_mode) || S_ISREG(ist.st_mode)))
             die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
         if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
+#ifdef DM_MAC_METAL_IO
+        const char *rom_path = getenv("DM_ROMFS");
+        if (m->img && ro && rom_path && !strcmp(dir,rom_path))
+            m->io_cache = dm_io_open(dir, m->img->fd);
+#endif
     }
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
@@ -2131,6 +2142,12 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         else rr = vf_read_ard(vfp, off, buf, sz, &got);
         vf_pair_unref(vfp);
     } else {
+#ifdef DM_MAC_METAL_IO
+        if (IMG_H(h) && sz && dm_io_read(g_mnt[IMG_M(h)].io_cache, base,
+                g_mnt[IMG_M(h)].img->e[IMG_K(h)].b, off, buf, sz)) {
+            rr = RES_OK; got = sz;
+        } else
+#endif
         rr = read_at(fd, base + off, buf, sz, &got, &reprep);
     }
     if (rr != RES_OK) return rr;
