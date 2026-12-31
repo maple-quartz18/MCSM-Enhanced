@@ -474,6 +474,87 @@ def owner_reuse(cache_log,heap_log,output):
     return result
 
 
+def check_menu_return(lines, confirm_at, menu_verified):
+    """Classify a scene-observe capture at the independently verified confirmation."""
+    event = re.compile(
+        r'^\[dm\] MCSM scene: (submit|signal) parent=(0x[0-9a-f]+) '
+        r'texture=(0x[0-9a-f]+)(?: result=(\d+))? \[(\d+\.\d+)s\]$')
+    sample = re.compile(r'^\[dm\] MCSM interrupt: input=0x1 npad sample \[(\d+\.\d+)s\]$')
+    active = {}
+    before = []
+    issues = []
+    samples = 0
+    arms = 0
+    next_submit = None
+    for number, line in enumerate(lines, 1):
+        line = line.rstrip()
+        if line == '[dm] DM_CTL: mcsm-menu-arm':
+            arms += 1
+        match = sample.fullmatch(line)
+        if match and float(match[1]) == confirm_at:
+            samples += 1
+        if not line.startswith('[dm] MCSM scene:'):
+            continue
+        match = event.fullmatch(line)
+        if not match:
+            issues.append(f'line {number}: unrecognized scene event or dropped request')
+            continue
+        kind, parent, texture, result, timestamp = match.groups()
+        seconds = float(timestamp)
+        key = (parent, texture)
+        if arms != 1 or (kind == 'submit') != (result is None):
+            issues.append(f'line {number}: invalid or unarmed request event')
+            continue
+        if kind == 'submit':
+            if key in active:
+                issues.append(f'line {number}: submission reuses an outstanding identity')
+                continue
+            request = {'parent': parent, 'texture': texture, 'submitted': seconds,
+                       'signal': None, 'result': None}
+            active[key] = request
+            if seconds <= confirm_at:
+                before.append(request)
+            elif next_submit is None or seconds < next_submit:
+                next_submit = seconds
+        else:
+            request = active.pop(key, None)
+            if request is None or seconds < request['submitted']:
+                issues.append(f'line {number}: signal has no preceding matching submission')
+                continue
+            request['signal'] = seconds
+            request['result'] = int(result)
+
+    if arms != 1 or samples != 1:
+        issues.append('expected one arm marker and one A sample at the supplied confirmation time')
+    if not menu_verified:
+        issues.append('verify visually that the game accepted the return and displayed the main menu')
+    if not before or next_submit is None:
+        issues.append('missing request coverage before or after confirmation')
+    if any(req['signal'] is None for req in before):
+        issues.append('missing completion signal for a request submitted before confirmation')
+    if any(confirm_at in (req['submitted'], req['signal']) for req in before):
+        issues.append('request event and confirmation share the same logged timestamp')
+
+    overlapping = [req for req in before if req['signal'] is not None
+                   and req['submitted'] < confirm_at < req['signal']]
+    nonzero = [req for req in before if req['result'] not in (None, 0)]
+    status = 'normal'
+    if issues:
+        status = 'inconclusive'
+    elif overlapping:
+        status = 'overlap'
+    elif nonzero:
+        status = 'unexpected-result'
+    return {
+        'status': status, 'confirmation_seconds': confirm_at, 'pre_confirmation_requests': len(before),
+        'last_pre_confirmation_signal': max((req['signal'] for req in before
+                                             if req['signal'] is not None and req['signal'] < confirm_at),
+                                            default=None),
+        'first_post_confirmation_submit': next_submit,
+        'overlapping_requests': overlapping, 'nonzero_results': nonzero, 'issues': issues,
+    }
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)
     b=sub.add_parser('build'); b.add_argument('--image',type=Path,required=True); b.add_argument('--output',type=Path,required=True)
@@ -485,6 +566,10 @@ def main():
     g=sub.add_parser('gpu-pages'); g.add_argument('--log',type=Path,required=True); g.add_argument('--jobs',type=Path,required=True); g.add_argument('--output',type=Path,required=True)
     r=sub.add_parser('job-results'); r.add_argument('--log',type=Path,required=True); r.add_argument('--output',type=Path,required=True)
     o=sub.add_parser('owner-reuse'); o.add_argument('--cache-log',type=Path,required=True); o.add_argument('--heap-log',type=Path,required=True); o.add_argument('--output',type=Path,required=True)
+    m = sub.add_parser('return-check', help='check the normal Main Menu return baseline')
+    m.add_argument('--log', type=Path, required=True)
+    m.add_argument('--confirm-at', type=float, required=True, help='timestamp of the final A Npad sample')
+    m.add_argument('--menu-verified', action='store_true', help='confirm visually that the main menu appeared')
     a=p.parse_args()
     if a.cmd=='build': print(json.dumps(build(a.image,a.output),ensure_ascii=False,indent=2))
     elif a.cmd=='find': find(a.catalog,a.pattern,max(1,min(a.limit,1000)))
@@ -494,5 +579,10 @@ def main():
     elif a.cmd=='jobs': print(json.dumps(jobs(a.log,a.output),ensure_ascii=False,indent=2))
     elif a.cmd=='gpu-pages': print(json.dumps(gpu_pages(a.log,a.jobs,a.output),ensure_ascii=False,indent=2))
     elif a.cmd=='job-results': print(json.dumps(job_results(a.log,a.output),ensure_ascii=False,indent=2))
-    else: print(json.dumps(owner_reuse(a.cache_log,a.heap_log,a.output),ensure_ascii=False,indent=2))
-if __name__=='__main__': main()
+    elif a.cmd=='owner-reuse': print(json.dumps(owner_reuse(a.cache_log,a.heap_log,a.output),ensure_ascii=False,indent=2))
+    else:
+        with a.log.open(encoding='utf-8', errors='replace') as log:
+            result = check_menu_return(log, a.confirm_at, a.menu_verified)
+        print(json.dumps(result, indent=2))
+        return 0 if result['status'] == 'normal' else 1
+if __name__=='__main__': raise SystemExit(main())

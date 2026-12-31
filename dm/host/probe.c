@@ -18,11 +18,16 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 void crash_set_trap_hook(int (*fn)(ucontext_t *uc));
 #if !TARGET_OS_IPHONE
 // Syntax module:offset[@x0 offset]. Put a brk at the guest address; on hit print x0..x3 (and the readable strings they point to) and a backtrace, then execute the original instruction from a trampoline slot and jump back.
 // The trampoline borrows x16: place probes only at function entries or at points where x16 is dead; the original instruction must not be PC-relative (adr/adrp/b/bl/ldr literal/cbz...).
-#define MAX_PROBE 40
+#define MAX_PROBE 64
+#define PROBE_SLOT_WORDS 8
+#define PROBE_SLOT_MAP_SIZE 0x4000
+_Static_assert(MAX_PROBE * PROBE_SLOT_WORDS * sizeof(uint32_t) <= PROBE_SLOT_MAP_SIZE,
+               "probe trampolines must fit in their executable mapping");
 typedef void (*probe_fn)(ucontext_t *uc);
 static struct { uint64_t at; uint32_t *slot; unsigned hits, seen; char name[40]; long dump, dpost; probe_fn fn; int freg; long foff; uint64_t fval; int hreg; } g_probe[MAX_PROBE];   // dpost: @*xN+off+dpost
 
@@ -152,8 +157,194 @@ static int resource_stream_match(uint64_t obj,uint64_t *page_out,uint64_t *range
     }
     return 0;
 }
+// Only selected chapter transfers participate in the lifecycle trace.
+static struct {
+    _Atomic uintptr_t parent, child, destination;
+    _Atomic uint64_t serial;
+} chapter_trace[16];
+static _Thread_local int chapter_submit = -1;
+static _Thread_local uint64_t chapter_free_serial;
+static _Thread_local uintptr_t chapter_free_pointer;
+static uint64_t chapter_child_at, chapter_signal_at, chapter_free_at, chapter_freed_at;
+
+static uint64_t menu_submit_at, menu_parent_at, menu_parent_return, menu_read_return, menu_worker_at;
+static uint64_t scene_signal_at;
+static uintptr_t menu_probe_slot[5];
+static _Atomic int menu_arm;
+static _Atomic uintptr_t menu_parent, menu_texture;
+static _Thread_local uintptr_t menu_submitting_texture;
+static int menu_wait;
+static int scene_trace;
+static _Atomic unsigned scene_dropped;
+static struct {
+    _Atomic uintptr_t parent, texture;
+} scene_jobs[64];
+
+static void scene_job_submit(uintptr_t parent, uintptr_t texture) {
+    if (parent <= 1) return;
+    for (size_t i = 0; i < sizeof scene_jobs / sizeof scene_jobs[0]; i++) {
+        uintptr_t empty = 0;
+        if (!atomic_compare_exchange_strong(&scene_jobs[i].parent, &empty, 1)) continue;
+        atomic_store(&scene_jobs[i].texture, texture);
+        fprintf(stderr, "[dm] MCSM scene: submit parent=%p texture=%p [%0.4fs]\n",
+                (void *)parent, (void *)texture, (now_ns() - g_t0_ns) / 1e9);
+        atomic_store(&scene_jobs[i].parent, parent);
+        return;
+    }
+    if (!atomic_fetch_add(&scene_dropped, 1))
+        fprintf(stderr, "[dm] MCSM scene: tracking table full, request skipped\n");
+}
+
+static void scene_job_signal(uintptr_t parent) {
+    if (parent <= 1) return;
+    for (size_t i = 0; i < sizeof scene_jobs / sizeof scene_jobs[0]; i++) {
+        uintptr_t expected = parent;
+        if (!atomic_compare_exchange_strong(&scene_jobs[i].parent, &expected, 1)) continue;
+        uintptr_t texture = atomic_load(&scene_jobs[i].texture);
+        uint32_t result;
+        memcpy(&result, (const void *)(parent + 0x10), sizeof result);
+        fprintf(stderr, "[dm] MCSM scene: signal parent=%p texture=%p result=%u [%0.4fs]\n",
+                (void *)parent, (void *)texture, result, (now_ns() - g_t0_ns) / 1e9);
+        atomic_store(&scene_jobs[i].parent, 0);
+        return;
+    }
+}
+
+void dm_mcsm_menu_arm(void) {
+    if (!atomic_load(&menu_parent)) atomic_store(&menu_arm, 1);
+}
+
+__attribute__((used)) static void menu_worker_hold(const void *job) {
+    LOG("MCSM menu: worker ready parent=%p texture=%p [%0.4fs]", job,
+        (void *)atomic_load(&menu_texture), (now_ns() - g_t0_ns) / 1e9);
+    if (menu_wait) {
+        const uint64_t deadline = now_ns() + 2000000000ull;
+        const struct timespec interval = { .tv_nsec = 5000000 };
+        while (now_ns() < deadline) nanosleep(&interval, NULL);
+    }
+    LOG("MCSM menu: worker release parent=%p [%0.4fs]", job, (now_ns() - g_t0_ns) / 1e9);
+}
+
+extern void dm_mcsm_menu_worker_entry(void);
+// This site follows a guest ABI call. Preserve the live return value and
+// resume the original MOV before the dedicated worker publishes completion.
+__asm__(".text\n.p2align 2\n.globl _dm_mcsm_menu_worker_entry\n"
+        "_dm_mcsm_menu_worker_entry:\n"
+        "sub sp, sp, #32\nstp x0, x17, [sp]\nstr x30, [sp,#16]\n"
+        "mov x0, x23\nadrp x16, _menu_worker_hold@PAGE\n"
+        "add x16, x16, _menu_worker_hold@PAGEOFF\nbl _dm_bigstack_enter\n"
+        "ldr x30, [sp,#16]\nldp x0, x17, [sp]\nadd sp, sp, #32\nbr x17\n");
+
+int dm_mcsm_trace_begin(const void *parent, const void *destination, uint64_t serial) {
+    if (!chapter_child_at) return -1;
+    for (int i = 0; i < 16; i++) {
+        uintptr_t empty = 0;
+        if (!atomic_compare_exchange_strong(&chapter_trace[i].parent, &empty, 1)) continue;
+        atomic_store(&chapter_trace[i].child, 0);
+        atomic_store(&chapter_trace[i].destination, (uintptr_t)destination);
+        atomic_store(&chapter_trace[i].serial, serial);
+        atomic_store(&chapter_trace[i].parent, (uintptr_t)parent);
+        chapter_submit = i;
+        LOG("MCSM lifecycle: ser=%llu submit parent=%p original=%p", (unsigned long long)serial, parent, destination);
+        return i;
+    }
+    LOG("MCSM lifecycle: tracking table full, request skipped");
+    return -1;
+}
+
+void dm_mcsm_trace_submitted(void) { chapter_submit = -1; }
+
+uint64_t dm_mcsm_trace_serial(const void *parent) {
+    if (!chapter_child_at) return 0;
+    for (int i = 0; i < 16; i++)
+        if (atomic_load(&chapter_trace[i].parent) == (uintptr_t)parent)
+            return atomic_load(&chapter_trace[i].serial);
+    return 0;
+}
+
+void dm_mcsm_trace_end(const void *parent) {
+    if (!chapter_child_at) return;
+    for (int i = 0; i < 16; i++) {
+        uintptr_t expected = (uintptr_t)parent;
+        if (atomic_compare_exchange_strong(&chapter_trace[i].parent, &expected, 0)) return;
+    }
+}
+
+static uint64_t chapter_trace_hit(uint64_t pc, const _STRUCT_ARM_THREAD_STATE64 *ss) {
+    if (pc == chapter_child_at && chapter_submit >= 0) {
+        atomic_store(&chapter_trace[chapter_submit].child, ss->__x[23]);
+        return atomic_load(&chapter_trace[chapter_submit].serial);
+    }
+    if (pc == chapter_freed_at) {
+        uint64_t serial = ss->__x[19] == chapter_free_pointer ? chapter_free_serial : 0;
+        chapter_free_serial = 0;
+        return serial;
+    }
+    if (pc == chapter_free_at) chapter_free_serial = 0;
+    for (int i = 0; i < 16; i++) {
+        uintptr_t parent = atomic_load(&chapter_trace[i].parent);
+        if (parent <= 1) continue;
+        uint64_t serial = atomic_load(&chapter_trace[i].serial);
+        if (pc == chapter_signal_at &&
+            (ss->__x[1] == parent || ss->__x[1] == atomic_load(&chapter_trace[i].child)))
+            return serial;
+        if (pc == chapter_free_at && ss->__x[1] == atomic_load(&chapter_trace[i].destination)) {
+            chapter_free_serial = serial;
+            chapter_free_pointer = ss->__x[1];
+            return serial;
+        }
+    }
+    return 0;
+}
+
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    if (pc && menu_worker_at) {
+        _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+        if (pc == menu_submit_at) {
+            if (atomic_load(&menu_arm)) {
+                uint32_t length;
+                memcpy(&length, (const void *)(uintptr_t)(ss->__sp + 0x40), sizeof length);
+                if (scene_trace || (length == 0x100000 && atomic_exchange(&menu_arm, 0)))
+                    menu_submitting_texture = ss->__x[19];
+            }
+            ss->__pc = menu_probe_slot[0];
+            return 1;
+        }
+        if (pc == menu_read_return) {
+            menu_submitting_texture = 0;
+            ss->__pc = menu_probe_slot[1];
+            return 1;
+        }
+        if (pc == menu_parent_at) {
+            if (menu_submitting_texture && ss->__lr == menu_parent_return) {
+                if (scene_trace) {
+                    scene_job_submit(ss->__x[1], menu_submitting_texture);
+                } else {
+                    atomic_store(&menu_texture, menu_submitting_texture);
+                    atomic_store(&menu_parent, ss->__x[1]);
+                }
+                menu_submitting_texture = 0;
+            }
+            ss->__pc = menu_probe_slot[2];
+            return 1;
+        }
+        if (pc == scene_signal_at) {
+            scene_job_signal(ss->__x[1]);
+            ss->__pc = menu_probe_slot[4];
+            return 1;
+        }
+        if (pc == menu_worker_at) {
+            ss->__pc = menu_probe_slot[3];
+            if (ss->__x[0] != ss->__x[23] && ss->__x[23] &&
+                ss->__x[23] == atomic_load(&menu_parent)) {
+                atomic_store(&menu_parent, 1);
+                ss->__x[17] = menu_probe_slot[3];
+                ss->__pc = (uintptr_t)dm_mcsm_menu_worker_entry;
+            }
+            return 1;
+        }
+    }
     if (pc == g_mcsm_tinfl_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_tinfl_entry; return 1; }
     if (pc == g_mcsm_deflate_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_deflate_entry; return 1; }
     if (pc && pc == mcsm_chapter_copy) {
@@ -193,7 +384,14 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         for (int k=0;k<2048 && !observed;k++) observed=job && atomic_load_explicit(&g_resource_jobs[k],memory_order_relaxed)==job;
         if (!observed) for(int i=0;i<g_nprobe;i++) if(g_probe[i].at==pc) {uc->uc_mcontext->__ss.__pc=(uint64_t)g_probe[i].slot;return 1;}
     }
+    int lifecycle = pc && (pc == chapter_child_at || pc == chapter_signal_at ||
+                           pc == chapter_free_at || pc == chapter_freed_at);
+    uint64_t lifecycle_serial = lifecycle ? chapter_trace_hit(pc, &uc->uc_mcontext->__ss) : 0;
     for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == pc) {
+        if (lifecycle && !lifecycle_serial) {
+            uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot;
+            return 1;
+        }
         if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
         uint64_t frame = dm_guest_frame();
         if (g_probe_every && frame >= g_probe_frame_first && frame <= g_probe_frame_last && ++g_probe[i].seen % g_probe_every) { uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
@@ -212,6 +410,7 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         probe_dump_once();
         flockfile(stderr);   // One block per hit when threads hit at once
         { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); ++g_probe[i].hits; fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x", g_probe[i].name, g_probe_every ? g_probe[i].seen : g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9, (unsigned long long)frame, thr_cur_handle()); }
+        if (lifecycle_serial) fprintf(stderr, " ser=%llu", (unsigned long long)lifecycle_serial);
         for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext->__ss.__x[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
         for (int r = 19; r < 24; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);
         if (getenv("DM_PROBE_ALL") || getenv("DM_MCSM_RESOURCE_TRACE") || getenv("DM_MCSM_TEXTURE_TRACE")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
@@ -245,9 +444,9 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
 static uint32_t *g_slots; static int g_slots_sealed;
 static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     if (g_nprobe >= MAX_PROBE) die("too many probes");
-    if (!g_slots) g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (!g_slots) g_slots = mmap(NULL, PROBE_SLOT_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     uint64_t at = (uint64_t)m->base + off;
-    uint32_t *w = (uint32_t *)at, *sl = g_slots + g_nprobe * 8;
+    uint32_t *w = (uint32_t *)at, *sl = g_slots + g_nprobe * PROBE_SLOT_WORDS;
     sl[0] = *w;                                  // Original instruction
     sl[1] = 0x58000050;                          // ldr x16, #8
     sl[2] = 0xD61F0200;                          // br x16
@@ -582,8 +781,61 @@ void probe_install(void) {
             }
         }
     }
+    const char *interrupt = getenv("DM_MCSM_INTERRUPT_PHASE");
+    if (interrupt && (!strcmp(interrupt, "menu") || !strcmp(interrupt, "menu-observe") ||
+                      !strcmp(interrupt, "scene-observe")) &&
+        !strcmp(DM_GAME_ID, "010059C002AC2000") &&
+        !strcmp(dm_main_build(), "c030115577de4703e8bdcf85eccf440f")) {
+        const struct { uint32_t offset, instruction; uint64_t *address; } points[] = {
+            {0xf33b0, 0x9100c3e1, &menu_submit_at},
+            {0xf33b8, 0x910d6274, &menu_read_return},
+            {0x34321c, 0xa9be4ff4, &menu_parent_at},
+            {0x342178, 0xaa0003e8, &menu_worker_at},
+            {0x345bec, 0xf81b0ff9, &scene_signal_at},
+        };
+        for (int k = 0; k < g_nmod; k++) if (!strcmp(g_mod[k].name, "main")) {
+            size_t count = !strcmp(interrupt, "scene-observe") ? 5 : 4;
+            size_t checked = 0;
+            uint64_t base = (uintptr_t)g_mod[k].base;
+            for (; checked < count; checked++)
+                if (*(const uint32_t *)(base + points[checked].offset) != points[checked].instruction)
+                    break;
+            if (checked != count || g_nprobe + count > MAX_PROBE) {
+                LOG("MCSM menu: diagnostics unavailable (probe conflict or signature mismatch)");
+                break;
+            }
+            menu_parent_return = base + 0x13c62c;
+            menu_wait = !strcmp(interrupt, "menu");
+            scene_trace = count == 5;
+            for (size_t j = 0; j < count; j++) {
+                probe_add(&g_mod[k], points[j].offset, -1, NULL);
+                menu_probe_slot[j] = (uintptr_t)g_probe[g_nprobe - 1].slot;
+                *points[j].address = base + points[j].offset;
+            }
+            break;
+        }
+    }
     // Bounded, opt-in resource tracing for this exact game build. Only probe
     // entries whose first instruction is safe to execute from a trampoline.
+    if (!scene_trace && getenv("DM_MCSM_LIFECYCLE_TRACE") && !strcmp(DM_GAME_ID, "010059C002AC2000") &&
+        !strcmp(dm_main_build(), "c030115577de4703e8bdcf85eccf440f")) {
+        const struct { uint64_t offset; uint32_t instruction; long dump; uint64_t *address; } points[] = {
+            {0x340ce4, 0xf90002d7, -1, &chapter_child_at},
+            {0x345bec, 0xf81b0ff9, (1L << 25) | 0x10, &chapter_signal_at},
+            {0x000b7c, 0xaa1303e1, -1, &chapter_free_at},
+            {0x000b84, 0xa9427bfd, -1, &chapter_freed_at},
+        };
+        for (int k = 0; k < g_nmod; k++) if (!strcmp(g_mod[k].name, "main")) {
+            for (unsigned j = 0; j < sizeof points / sizeof points[0]; j++) {
+                uint64_t address = (uint64_t)g_mod[k].base + points[j].offset;
+                if (*(uint32_t *)address != points[j].instruction || g_nprobe >= MAX_PROBE)
+                    die("MCSM lifecycle: cannot install main+%#llx", (unsigned long long)points[j].offset);
+                probe_add(&g_mod[k], points[j].offset, points[j].dump, NULL);
+                *points[j].address = address;
+            }
+            break;
+        }
+    }
     if (getenv("DM_MCSM_RESOURCE_TRACE") && !strcmp(DM_GAME_ID,"010059C002AC2000") &&
         !strcmp(dm_main_build(),"c030115577de4703e8bdcf85eccf440f")) {
         static const struct { uint64_t off; uint32_t insn; long dump; } specs[] = {
@@ -667,8 +919,12 @@ void probe_install(void) {
                 int exists=0;
                 for (int i=0;i<g_nprobe;i++) if (g_probe[i].at==at) exists=1;
                 if (exists) continue;
-                if (g_nprobe>=MAX_PROBE || *(uint32_t *)at!=points[j].insn) {
-                    LOG("MCSM texture trace: skipped main+%#llx", (unsigned long long)points[j].off);
+                if (g_nprobe>=MAX_PROBE) {
+                    LOG("MCSM texture trace: probe capacity reached; remaining points skipped");
+                    break;
+                }
+                if (*(uint32_t *)at!=points[j].insn) {
+                    LOG("MCSM texture trace: signature mismatch at main+%#llx", (unsigned long long)points[j].off);
                     continue;
                 }
                 // x8 is sp+0x10 at submission. Dump the leading request
@@ -681,7 +937,7 @@ void probe_install(void) {
             break;
         }
     }
-    if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
+    if (g_slots && !g_slots_sealed) { mprotect(g_slots, PROBE_SLOT_MAP_SIZE, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, PROBE_SLOT_MAP_SIZE); g_slots_sealed = 1; }
     if (g_mcsm_tinfl_at) {
         extern int dm_mcsm_tinfl_differential(void *, int); extern void dm_mcsm_tinfl_set_host_enabled(int);
         for (int i=0;i<g_nprobe;i++) if (g_probe[i].at==g_mcsm_tinfl_at) {

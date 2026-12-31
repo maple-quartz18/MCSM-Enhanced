@@ -103,7 +103,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
-| [Minecraft: Story Mode - The Complete Adventure](#minecraft-story-mode---the-complete-adventure) | 0 | 0 | 0 | 0 | 5 | `build` → `game` | `fixed` |
+| [Minecraft: Story Mode - The Complete Adventure](#minecraft-story-mode---the-complete-adventure) | 0 | 0 | 0 | 0 | 7 | `build` → `game` | `fixed` |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `structural` |
 | [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
@@ -607,10 +607,12 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **1.0.0 `main`** `c0301155…`
   - host [loader.c:1317](../../dm/host/loader.c#L1317): build check
-  - host [probe.c:494](../../dm/host/probe.c#L494): build check
-  - host [probe.c:501](../../dm/host/probe.c#L501): build check
-  - host [probe.c:588](../../dm/host/probe.c#L588): build check
-  - host [probe.c:650](../../dm/host/probe.c#L650): build check
+  - host [probe.c:693](../../dm/host/probe.c#L693): build check
+  - host [probe.c:700](../../dm/host/probe.c#L700): build check
+  - host [probe.c:788](../../dm/host/probe.c#L788): build check
+  - host [probe.c:821](../../dm/host/probe.c#L821): build check
+  - host [probe.c:840](../../dm/host/probe.c#L840): build check
+  - host [probe.c:902](../../dm/host/probe.c#L902): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

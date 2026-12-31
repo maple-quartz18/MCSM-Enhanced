@@ -126,6 +126,7 @@ static void script_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, i
     if (!p) shake_note();
 }
 static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { script_set_player(0, buttons, lx, ly, rx, ry); }
+static _Atomic uint64_t g_interrupt_input;
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
 // DM_KEYS scripted input (for tests): "[p<1..8>:]seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,p2:16:A,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
 //   L<x>/<y> and R<x>/<y> = a stick tilted part way (each -1 to 1, y up: a cursor that a full tilt sweeps past its target), T<x>x<y> = a touch at normalized picture coordinates (origin top left) for the hold time, and Shake = the controller shaken for the hold time (at least one whole shake);
@@ -339,6 +340,7 @@ usage:
 //   (crash_dump_now, as the iOS app's DM_LOG_PORT dump; scripts/regress.py asks for it before stopping a hung game), "program <n>" makes oe::ExecuteProgram(n) with no parameters (a multi-program application's way between its programs, headless), "webshot <path>" saves the offline page shown as a PNG, "#…" is ignored.
 //   Look at a screen, decide, press, look again: menus whose timing moves from run to run (loading) need no blind timed script
 __attribute__((weak)) void mtl_hdr_set_requested(int mode) { (void)mode; }   // nvn_mtl.m; host tests without graphics stay no-ops
+__attribute__((weak)) void dm_mcsm_menu_arm(void) {}
 static void *ctl_main(void *arg) {
     const char *path = arg; long off = 0; char line[1100];
     if (getenv("DM_PREV_PROGRAM") || getenv("DM_RELAUNCH")) {   // oe::ExecuteProgram or oe::RequestToRelaunchApplication started this program in the last one's place: that program acted on what the file holds
@@ -351,6 +353,11 @@ static void *ctl_main(void *arg) {
                 size_t n = strlen(line); if (!n || line[n - 1] != '\n') break;   // a line still being written: read it next time
                 off += (long)n; line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
                 if (!n || line[0] == '#') continue;
+                if (!strcmp(line, "mcsm-menu-arm")) {
+                    dm_mcsm_menu_arm();
+                    LOG("DM_CTL: mcsm-menu-arm");
+                    continue;
+                }
                 if (!strncmp(line, "amiibo ", 7)) { int dm_amiibo_scan(const char *path); dm_amiibo_scan(line + 7); continue; }
                 if (!strcmp(line, "amiibo-remove")) { void dm_amiibo_remove(void); dm_amiibo_remove(); continue; }
                 if (!strcmp(line, "dump")) { crash_dump_now("DM_CTL dump"); continue; }
@@ -396,6 +403,11 @@ static void *ctl_main(void *arg) {
                 parse_keys(line, &st);
                 LOG("DM_CTL: press %#llx (hold %.2f s)", (unsigned long long)st.btn, st.hold);
                 if (st.tap) { dm_touch t = {0, st.tx, st.ty}; dm_touch_script(&t, 1); }
+                if (getenv("DM_MCSM_INTERRUPT_PHASE")) {
+                    LOG("MCSM interrupt: input=%#llx publish [%0.4fs]", (unsigned long long)st.btn,
+                        (now_ns() - g_t0_ns) / 1e9);
+                    atomic_store(&g_interrupt_input, st.btn & (DM_BTN_A | DM_BTN_B));
+                }
                 script_set(st.btn, st.lx, st.ly, st.rx, st.ry); usleep((useconds_t)(st.hold * 1e6)); script_set(0, 0, 0, 0, 0);
                 if (st.tap) dm_touch_script(NULL, 0);
             }
@@ -1049,7 +1061,8 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     // The physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
     if (atomic_load_explicit(&g_rec_on, memory_order_relaxed))
         rec_read(pl, (b & (0xffffull | DM_BTN_RSL | DM_BTN_RSR)) | (!pl ? ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE) : 0), a);
-    b |= atomic_load(&g_sc_btn[pl]) | atomic_exchange(&g_sc_latch[pl], 0);
+    uint64_t scripted = atomic_load(&g_sc_btn[pl]) | atomic_exchange(&g_sc_latch[pl], 0);
+    b |= scripted;
     uint64_t c = atomic_load(&g_sc_axes[pl]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
     if (held) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: the game reads nothing (the latches were taken all the same)
     if (!pl && dm_stick_motion_enabled()) a[2] = a[3] = 0;
@@ -1061,6 +1074,13 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     stick_circle(a);
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     s->buttons = b | stick_dirs(a);
+    if (!pl && !held) {
+        uint64_t pending = atomic_load_explicit(&g_interrupt_input, memory_order_relaxed);
+        uint64_t sampled = pending & scripted & s->buttons;
+        if (sampled && atomic_compare_exchange_strong(&g_interrupt_input, &pending, 0))
+            LOG("MCSM interrupt: input=%#llx npad sample [%0.4fs]", (unsigned long long)sampled,
+                (now_ns() - g_t0_ns) / 1e9);
+    }
     s->attributes = ATTR_CONNECTED | halves;
     if (id == NPAD_HANDHELD) s->attributes |= ATTR_WIRED | ATTR_LEFT_WIRED | ATTR_RIGHT_WIRED;
 }

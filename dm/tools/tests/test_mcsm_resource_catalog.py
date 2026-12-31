@@ -133,4 +133,59 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(cat.FormatError): list(cat.image_entries(b'bad'))
         with self.assertRaises(cat.FormatError): cat.Container(b'ZCTT'+struct.pack('<IIQQ',64,1,28,999),0,28)
 
+
+class MenuReturnTests(unittest.TestCase):
+    def test_reused_parent_is_paired_per_submission(self):
+        lines = [
+            '[dm] DM_CTL: mcsm-menu-arm',
+            '[dm] MCSM scene: submit parent=0xa texture=0xb [1.1000s]',
+            '[dm] MCSM scene: signal parent=0xa texture=0xb result=0 [1.2000s]',
+            '[dm] MCSM scene: submit parent=0xa texture=0xb [1.3000s]',
+            '[dm] MCSM scene: signal parent=0xa texture=0xb result=0 [1.4000s]',
+            '[dm] MCSM interrupt: input=0x1 npad sample [2.0000s]',
+            '[dm] MCSM scene: submit parent=0xa texture=0xc [2.1000s]',
+        ]
+        result = cat.check_menu_return(lines, 2.0, True)
+        self.assertEqual(result['status'], 'normal')
+        self.assertEqual(result['pre_confirmation_requests'], 2)
+        self.assertEqual(result['last_pre_confirmation_signal'], 1.4)
+        self.assertEqual(result['first_post_confirmation_submit'], 2.1)
+
+    def test_overlap_and_error_are_not_the_normal_baseline(self):
+        m = '[dm] MCSM interrupt: input=0x1 npad sample [2.0000s]'
+        prefix = ['[dm] DM_CTL: mcsm-menu-arm', '[dm] MCSM scene: submit parent=0xa texture=0xb [1.1000s]']
+        suffix = ['[dm] MCSM scene: submit parent=0xa texture=0xc [2.3000s]']
+        overlap = cat.check_menu_return(
+            prefix + [m, '[dm] MCSM scene: signal parent=0xa texture=0xb result=0 [2.2000s]'] + suffix,
+            2.0, True)
+        self.assertEqual(overlap['status'], 'overlap')
+        self.assertEqual(overlap['overlapping_requests'][0]['texture'], '0xb')
+        failed = cat.check_menu_return(
+            prefix + ['[dm] MCSM scene: signal parent=0xa texture=0xb result=2 [1.2000s]', m] + suffix,
+            2.0, True)
+        self.assertEqual(failed['status'], 'unexpected-result')
+        self.assertEqual(failed['nonzero_results'][0]['result'], 2)
+
+    def test_incomplete_or_ambiguous_evidence_is_inconclusive(self):
+        lines = [
+            '[dm] DM_CTL: mcsm-menu-arm',
+            '[dm] MCSM scene: submit parent=0xa texture=0xb [1.1000s]',
+            '[dm] MCSM scene: signal parent=0xa texture=0xb result=0 [1.2000s]',
+            '[dm] MCSM interrupt: input=0x1 npad sample [2.0000s]',
+            '[dm] MCSM scene: submit parent=0xa texture=0xc [2.1000s]',
+        ]
+        for label, trace, verified in (
+            ('missing signal', lines[:2] + lines[3:], True),
+            ('wrong texture', [line.replace('texture=0xb result=', 'texture=0xd result=') for line in lines], True),
+            ('duplicate active identity', lines[:2] + lines[1:], True),
+            ('dropped record', lines + ['[dm] MCSM scene: tracking table full, request skipped'], True),
+            ('timestamp tie', [line.replace('1.2000s', '2.0000s') for line in lines], True),
+            ('missing confirm sample', lines[:3] + lines[4:], True),
+            ('missing return trace', lines[:-1], True),
+            ('menu not verified', lines, False),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(cat.check_menu_return(trace, 2.0, verified)['status'], 'inconclusive')
+
+
 if __name__=='__main__': unittest.main()

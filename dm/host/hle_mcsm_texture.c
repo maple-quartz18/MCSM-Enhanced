@@ -7,6 +7,8 @@
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/tex/mcsm_direct_layout.h"
 #include <stddef.h>
+#include <stdatomic.h>
+#include <time.h>
 
 int dm_fs_matches_romfs_entry(uint64_t handle, const char *path, uint64_t length);
 
@@ -72,6 +74,26 @@ TASK_ENTRY(texture_delete, void, (container_task *));
 TASK_ENTRY(texture_output, stream_op *, (container_task *));
 #undef TASK_ENTRY
 
+static _Atomic uint64_t interrupt_serial;
+static _Atomic int interrupt_gate_used;
+
+// Called only on the build-checked dedicated worker dispatch. The gate
+// never holds the transfer mutex and always expires, even without input.
+static void interrupt_gate(uint64_t serial, const void *caller, const char *phase) {
+    if (!serial || serial != atomic_load(&interrupt_serial) || caller != main_base + 0x342178) return;
+    const char *mode = getenv("DM_MCSM_INTERRUPT_PHASE");
+    if (!mode || strcmp(mode, phase) || atomic_exchange(&interrupt_gate_used, 1)) return;
+    const uint64_t deadline = now_ns() + 2000000000ull;
+    LOG("MCSM interrupt: ser=%llu gate=%s begin [%0.4fs]", (unsigned long long)serial,
+        phase, (now_ns() - g_t0_ns) / 1e9);
+    for (uint64_t now = now_ns(); now < deadline; now = now_ns()) {
+        const struct timespec remaining = { .tv_nsec = 5000000 };
+        nanosleep(&remaining, NULL);
+    }
+    LOG("MCSM interrupt: ser=%llu gate=%s end [%0.4fs]", (unsigned long long)serial,
+        phase, (now_ns() - g_t0_ns) / 1e9);
+}
+
 // The scheduler runs this method after the file job. Publish the final
 // byte count and result only once the GPU buffer or CPU fallback is ready.
 static void *texture_perform(container_task *task, void *thread) {
@@ -80,15 +102,21 @@ static void *texture_perform(container_task *task, void *thread) {
     const void *child = task->children[0];
     if (((uintptr_t)child & 3) || word(child, 0) != (uintptr_t)main_base + 0x1846a28) goto failed;
     uint32_t result = field(child, 0x10);
+    uint64_t serial = dm_mcsm_trace_serial(task);
+    if (serial) LOG("MCSM lifecycle: ser=%llu child result=%u child=%p parent=%p",
+                    (unsigned long long)serial, result, child, task);
     if (result) {
         task->result = result;
         return NULL;
     }
+    const void *caller = dm_bigstack_caller(__builtin_return_address(0));
+    interrupt_gate(serial, caller, "before");
     const stream_op *read = (const stream_op *)((const uint8_t *)child + 0x80);
     if (read->transferred != read->length ||
         !dm_mcsm_transfer_complete(task, read->destination, read->transferred)) goto failed;
     task->op.transferred = task->op.length;
     task->result = 0;
+    interrupt_gate(serial, caller, "after");
     return NULL;
 failed:
     LOG("[RED] MCSM transfer: incomplete compressed read or decode failure");
@@ -99,6 +127,9 @@ failed:
 static stream_op *texture_output(container_task *task) {
     const void *caller = dm_bigstack_caller(__builtin_return_address(0));
     if (caller == main_base + 0xf3534) {
+        uint64_t serial = dm_mcsm_trace_serial(task);
+        if (serial) LOG("MCSM lifecycle: ser=%llu callback parent=%p result=%u",
+                        (unsigned long long)serial, task, task->result);
         const uint8_t *pixels = dm_mcsm_chapter_read_output(task);
         if (pixels) {
             // The callback reads this descriptor before invoking another
@@ -113,16 +144,22 @@ static stream_op *texture_output(container_task *task) {
     return original->output(task);
 }
 
-static void texture_destroy(container_task *task) {
+static void texture_cleanup(container_task *task, void (*cleanup)(container_task *)) {
+    uint64_t serial = dm_mcsm_trace_serial(task);
+    const void *allocator = serial ? task->op.allocator : NULL;
+    const void *destination = serial ? task->op.destination : NULL;
     dm_mcsm_transfer_end(task);
     task->methods = original;
-    original->destroy(task);
+    cleanup(task);
+    if (serial) {
+        LOG("MCSM lifecycle: ser=%llu original cleanup returned allocator=%p destination=%p",
+            (unsigned long long)serial, allocator, destination);
+        dm_mcsm_trace_end(task);
+    }
 }
-static void texture_delete(container_task *task) {
-    dm_mcsm_transfer_end(task);
-    task->methods = original;
-    original->delete_task(task);
-}
+
+static void texture_destroy(container_task *task) { texture_cleanup(task, original->destroy); }
+static void texture_delete(container_task *task) { texture_cleanup(task, original->delete_task); }
 
 // The guest's non-trivial JobHandle result is constructed at x8. The
 // container already owns an initialized, empty vector of child handles.
@@ -184,8 +221,17 @@ __attribute__((used)) static int texture_request(const void *stream, container_t
                                 block, offset, physical + block, &read.length)) return 0;
     // The file job owns its input allocation. The parent keeps that job
     // alive until its original destructor releases the child vector.
+    int trace = chapter ? dm_mcsm_trace_begin(task, task->op.destination, nvn->serial) : -1;
+    if (trace >= 0 && block == 5362 && getenv("DM_MCSM_INTERRUPT_PHASE")) {
+        uint64_t empty = 0;
+        if (atomic_compare_exchange_strong(&interrupt_serial, &empty, nvn->serial))
+            LOG("MCSM interrupt: ser=%llu selected [%0.4fs]", (unsigned long long)nvn->serial,
+                (now_ns() - g_t0_ns) / 1e9);
+    }
     dm_mcsm_file_async((void *)file, &read, task->children, async_read);
+    if (trace >= 0) dm_mcsm_trace_submitted();
     if (!task->children[0]) {
+        if (trace >= 0) dm_mcsm_trace_end(task);
         dm_mcsm_transfer_end(task);
         return 0;
     }
