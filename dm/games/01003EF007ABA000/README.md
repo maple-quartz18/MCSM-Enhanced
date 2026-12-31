@@ -2,6 +2,8 @@
 
 Switch 1.0.0 (`v0`) uses Telltale Tool, FMOD, Nintendo SDK 4.5.0 and NVN. The [profile](game.tsv) loads `main` and `sdk` with the shared rewriter. The game needs no title-specific patches. Its 3.14 GiB heap fits the standard 3.25 GiB region.
 
+The MCSM Enhanced engine uses the general renderer for this profile. Its Season One scene-depth, skinned-motion, and Temporal integration is not enabled here.
+
 ## Mac verification
 
 Use the NSP script with `--platform mac --seen-shaders` for the opening. From a fresh save, press A at the title, choose **Play Episodes**, **Start New Story**, the first appearance and **Start Episode 1**, then confirm the default brightness. The windowed host with audio and the Metal HUD enabled reached the 3D recap in **Hero in Residence** with `DM_KEYS=12:A*9/5`.

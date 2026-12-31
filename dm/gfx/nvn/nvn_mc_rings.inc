@@ -11,7 +11,7 @@ static unsigned mc_nrings;
 static _Thread_local mc_buffer mc_init[3];
 static _Thread_local unsigned mc_init_count;
 static int mc_ring_title(void) {
-    return DM_GAME_MCSM_SCENE_MOTION;
+    return dm_mcsm_scene_motion_enabled();
 }
 static void mc_ring_add(const NVNbuffer *handle, uintptr_t address, size_t size) {
     if (!mc_ring_title()) return;

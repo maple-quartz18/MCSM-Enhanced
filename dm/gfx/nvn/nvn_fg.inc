@@ -29,6 +29,8 @@ static int mc_fg_period(double period, int rate, double tick) {
 }
 
 static int fg_requested(void) {
+    // A game profile may load before the main module supplies its build ID.
+    if (DM_GAME_MCSM_SCENE_MOTION && !*dm_main_build()) return 0;
     if (g_fg_mode >= 0) return g_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
     int sup = g_q4 != nil;

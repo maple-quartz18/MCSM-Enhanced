@@ -192,6 +192,13 @@ extern module_t *g_mod;         // allocated once from the NSO list and NRO mani
 extern int g_nmod;
 // main's build ID (empty if none): code with fixed addresses in a game's module runs only on the build they were found in
 static inline const char *dm_main_build(void) { for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return g_mod[i].build_id; return ""; }
+
+// The game profile names the main build whose captured scene and vertex layouts were verified.
+static inline int dm_mcsm_scene_motion_enabled(void) {
+    const dm_game_t *game = dm_game_cur();
+    const char *expected = game->mcsm_scene_motion_build;
+    return game->mcsm_scene_motion && expected && *expected && !strcmp(expected, dm_main_build());
+}
 // Four thread-local slots: K18 = the Switch's x18, KTLS = tpidr_el0, KTLR = tpidrro_el0 (ThreadLocalRegion), KGATE = host gate entry; the actual key numbers are written into the key page by the loader
 extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
 

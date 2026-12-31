@@ -1,3 +1,13 @@
+# MCSM Enhanced
+
+MCSM Enhanced is a downstream fork of [nxnative](https://github.com/seedds/nxnative) for Minecraft: Story Mode on Apple silicon Macs. It follows nxnative main and carries an independently maintained presentation experiment.
+
+For The Complete Adventure 1.0.0 (main build `c030115577de4703e8bdcf85eccf440f`), it captures scene depth and motion, tracks previous CPU-skinned vertex positions, and can run MetalFX Temporal before Apple frame interpolation. The 60-to-120 presentation path requires a matching fixed 120 Hz display and two display-link ticks per game frame. Scene-motion support is gated by the game's main build ID. Season Two uses the general nxnative rendering path and has not been validated with the Season One provider.
+
+The Mac test configuration uses `DM_PRESENT_UPSCALE=temporal` and `DM_FRAMEGEN=2`. `DM_METAL_IO=1` opts into experimental RomFS read-ahead. A Mac run on Apple M6 reached a 3D scene with valid motion samples and displayed generated frames. The experiment's scene and version coverage is limited, and the game files, shaders, save data and keys are not included.
+
+The remaining documentation describes the upstream project and its build workflow.
+
 # nxnative
 
 Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone and iPad. One script packs your game into a Mac app or an unsigned IPA that you sideload.

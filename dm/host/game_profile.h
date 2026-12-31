@@ -53,6 +53,7 @@ typedef struct {
     const char *ue_fps_cvar;
     int present_snap;
     int mcsm_scene_motion;
+    const char *mcsm_scene_motion_build;
     int shared_font_ttf;   // -1 = unset (auto by SDK), 0 = bfttf, 1 = ttf
     int pad_layout;
     int opmode;

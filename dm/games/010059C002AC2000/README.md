@@ -2,6 +2,8 @@
 
 Version 1.0.0 uses Telltale Tool, FMOD, SDK 0.12.17 and NVN. See [the profile](game.tsv) for all five module IDs. The first thread required [legacy stack placement](../../../docs/reference/memory.md#sdk-0-hardcodes-36-bit-address-space-bounds). The game checks [NVN 52.32](../../../docs/reference/nvn-objects.md#older-nvn-minor-versions-from-the-sdk) during device initialization. The Mac build compiled 246 vertex and 2,449 pixel shaders. Episode 8 and save reload were exercised on M6. Other episodes and iOS have not been fully tested.
 
+The scene-motion provider applies only to main build `c030115577de4703e8bdcf85eccf440f`. Unregistered builds, missing build IDs and the Season Two profile retain the general rendering path.
+
 ## Mac camera reprojection
 
 The full-size depth resolve (`3482cd1039164e18_b`) reads the scene depth before the HUD clears it. Its 768-byte fragment uniform block supplies current and previous view-projection rows 0–3 and 26–29, inverse view rows 18–20, projection scales 10–11, lens parameters at row 5 and depth conversion coefficients at row 34. Consecutive camera captures confirmed the previous matrix. Match the current frame, shader and 1280×720 R32Float output instead of a fixed texture number.

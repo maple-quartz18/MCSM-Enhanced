@@ -16,7 +16,8 @@ RUN_SAVE_SYNC_SHARDS = $(addprefix run-save-sync-,$(SAVE_SYNC_SHARDS))
 TSAN_SAVE_SYNC_SHARDS = $(addprefix tsan-run-save-sync-,$(SAVE_SYNC_SHARDS))
 .PHONY: run-core run-fs run-save-sync-aux $(RUN_SAVE_SYNC_SHARDS) run-audio run-audio-aux run-condvar-old run-sched run-net run-media run-input
 run: run-core run-fs run-save-sync-aux $(RUN_SAVE_SYNC_SHARDS) run-audio run-audio-aux run-condvar-old run-sched run-net run-media run-input
-run-core: $(B)/t_game_profile $(B)/t_language $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_mii $(B)/t_fpslock $(B)/t_uecvar $(B)/t_oodle $(B)/t_ue_heap_span $(B)/t_audren_work $(B)/t_audren_layout $(B)/t_swkbd $(B)/t_err $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_bigstack $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_nv $(B)/t_objmap $(B)/t_stack_alloc $(B)/t_vi_history $(B)/t_account $(B)/t_fs_archive $(B)/t_nro $(B)/t_jit_capture $(B)/t_symbols $(B)/t_gates $(B)/t_server_environment $(B)/t_arm32_xlate $(B)/arm32_xlate | $(B)
+run-core: $(B)/t_mcsm_capability $(B)/t_game_profile $(B)/t_language $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_mii $(B)/t_fpslock $(B)/t_uecvar $(B)/t_oodle $(B)/t_ue_heap_span $(B)/t_audren_work $(B)/t_audren_layout $(B)/t_swkbd $(B)/t_err $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_bigstack $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_nv $(B)/t_objmap $(B)/t_stack_alloc $(B)/t_vi_history $(B)/t_account $(B)/t_fs_archive $(B)/t_nro $(B)/t_jit_capture $(B)/t_symbols $(B)/t_gates $(B)/t_server_environment $(B)/t_arm32_xlate $(B)/arm32_xlate | $(B)
+	$(B)/t_mcsm_capability
 	$(B)/t_game_profile
 	$(B)/t_language
 	$(B)/t_heap_size
@@ -244,6 +245,9 @@ $(B)/t_mods: t_mods.c memory_profile/game_profile.h ../hle_mods.c ../hle.h ../dm
 mods: $(B)/t_mods
 	TMPDIR="$(abspath $(B))" $(B)/t_mods
 run: exl
+$(B)/t_mcsm_capability: t_mcsm_capability.c ../dm.h ../game_profile.c ../game_profile.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_mcsm_capability.c ../game_profile.c
+
 $(B)/t_game_profile: t_game_profile.c ../game_profile.c ../game_profile.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_game_profile.c ../game_profile.c
 $(B)/t_heap_size: t_heap_size.c ../hle_svc.c ../dm.h $(GAME_H) | $(B)

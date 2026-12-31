@@ -59,6 +59,8 @@ int main(void) {
         "fps_target\t60\n"
         "fps_hold\t0\n"
         "clock_poll\t1\n"
+        "mcsm_scene_motion\t1\n"
+        "mcsm_scene_motion_build\tc030115577de4703e8bdcf85eccf440f\n"
         "shared_font_ttf\t1\n"
         "nvn_api_major\t53\n"
         "nvn_api_minor\t313\n"
@@ -73,6 +75,7 @@ int main(void) {
     CHECK(!strcmp(DM_GAME_APP_TITLE_ID, "0100ABCDEF012000"), "app_title_id");
     CHECK(!strcmp(DM_GAME_NAME, "Test Game"), "name");
     CHECK(DM_GAME_PROGRAM_ID == 0x0100ABCDEF012000ull, "program_id");
+    CHECK(dm_game_cur()->mcsm_scene_motion && !strcmp(dm_game_cur()->mcsm_scene_motion_build, "c030115577de4703e8bdcf85eccf440f"), "scene motion verified build");
     CHECK(DM_GAME_NMOD == 3 && !strcmp(dm_game_cur()->modules[1], "subsdk0"), "modules");
     CHECK(dm_game_cur()->nbuild_modules == 1 && !strcmp(dm_game_cur()->build_modules[0].val, "main sdk"), "build_module");
     CHECK(dm_game_cur()->ndisplay_versions == 1 && !strcmp(dm_game_cur()->display_versions[0].val, "1.2.3"), "display_version");

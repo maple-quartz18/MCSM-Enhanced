@@ -235,6 +235,9 @@ def resolve_profile(g):
     if not utp.isdigit(): sys.exit(f"{g.id}: ue_texture_pool must be megabytes (0 = the game's own pool): {utp}")
     ufc = g.get('ue_fps_cvar', 't.MaxFPS')   # the Unreal console variable the host writes fps_target into (hle_fpslock.c; found by name by the rewriter, ue_cvar.py NAMES): a game's own frame limit its settings apply to t.MaxFPS
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,30}', ufc): sys.exit(f'{g.id}: ue_fps_cvar must be a console variable name: {ufc}')
+    mcsm_build = g.get('mcsm_scene_motion_build', '')
+    if mcsm_build and not re.fullmatch(r'[0-9a-f]{32}', mcsm_build):
+        sys.exit(f'{g.id}: mcsm_scene_motion_build must be a 32-digit lowercase build ID')
     ps = g.get('present_snap', 'off')   # present snapshots by default (nvn_mtl.m mtl_snap_on; DM_PRESENT_SNAP and the iOS launcher's Frame buffering override it): on / off
     if ps not in ('on', 'off'): sys.exit(f'{g.id}: present_snap must be on or off: {ps}')
     if g.get('pso_mtl4', ''): print(f'{g.id}: pso_mtl4 is ignored: Metal 4 pipelines run by default for every NVN game on Mac and iOS (DM_PSO_MTL4=0 turns them off)', file=sys.stderr)
@@ -326,6 +329,7 @@ def resolve_profile(g):
         'ue_fps_cvar': ufc,
         'present_snap': int(ps == 'on'),
         'mcsm_scene_motion': int(g.get('mcsm_scene_motion', '0')),
+        'mcsm_scene_motion_build': mcsm_build,
         'shared_font_ttf': int(sf == 'ttf') if has_sf else None,
         'pad_layout': ('simple', 'full', 'touch').index(pl),
         'opmode': int(om == 'console'),
@@ -352,7 +356,7 @@ _TSV_SCALAR_KEYS = (
     'args', 'env', 'launch_param', 'mem_39bit', 'stdalloc_cap',
     'snowdrop_large', 'snowdrop_512k', 'snowdrop_64k', 'present_display',
     'core_preempt', 'clock_poll', 'fps_target', 'fps_max', 'fps_hold',
-    'ue_texture_pool', 'ue_fps_cvar', 'present_snap', 'mcsm_scene_motion', 'pad_layout',
+    'ue_texture_pool', 'ue_fps_cvar', 'present_snap', 'mcsm_scene_motion', 'mcsm_scene_motion_build', 'pad_layout',
     'opmode', 'perf_boost', 'shader_key_skip_off', 'shader_key_skip_len',
     'invalidate_wait', 'upscaler_keys', 'upscaler_n',
 )
