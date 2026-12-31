@@ -252,6 +252,13 @@ $(B)/t_fs_metal_io: t_fs_metal_io.c t_fs.c t_fs_stub.c ../hle_fs.c ../romfs_meta
 check_t_fs_metal_io: $(B)/t_fs_metal_io
 	$(B)/t_fs_metal_io
 
+$(B)/t_metal_io_p2: t_metal_io_p2.m ../romfs_metal_io.m ../romfs_metal_io.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fobjc-arc -DDM_METAL_IO_TEST -o $@ t_metal_io_p2.m ../romfs_metal_io.m -framework Foundation -framework Metal
+
+.PHONY: check_t_metal_io_p2
+check_t_metal_io_p2: $(B)/t_metal_io_p2
+	MTL_DEBUG_LAYER=1 $(B)/t_metal_io_p2
+
 $(B)/t_metal_io_p1: t_metal_io_p1.m ../romfs_metal_io.m ../romfs_metal_io.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fobjc-arc -DDM_METAL_IO_TEST -o $@ t_metal_io_p1.m ../romfs_metal_io.m -framework Foundation -framework Metal
 

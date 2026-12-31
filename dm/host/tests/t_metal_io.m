@@ -15,14 +15,15 @@ int main(int argc,char **argv) { @autoreleasepool {
         uint64_t off=e.b-196625;
         assert(!dm_io_read(c,e.a,e.b,e.b-1,a,2));
         assert(!dm_io_read(c,e.a,e.b,off,a,65536));
+        assert(!dm_io_read(c,e.a,e.b,off+65536,a,65536));
         int hit=0;
         for (int j=0;j<1000 && !hit;j++) {
             usleep(1000);
-            hit=dm_io_read(c,e.a,e.b,off+65536,a,131089);
+            hit=dm_io_read(c,e.a,e.b,off+131072,a,65553);
         }
         assert(hit);
-        assert(pread(m->fd,b,131089,e.a+off+65536)==131089);
-        assert(!memcmp(a,b,131089)); hits++;
+        assert(pread(m->fd,b,65553,e.a+off+131072)==65553);
+        assert(!memcmp(a,b,65553)); hits++;
         if(e.a+off>UINT32_MAX) high++;
     }
     assert(hits && high);

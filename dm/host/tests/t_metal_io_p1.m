@@ -42,12 +42,13 @@ int main(void) {
         unsigned char *block = malloc(ReadSize);
         assert(block);
         assert(!dm_io_read(cache, 0, FileSize, 0, block, ReadSize));
+        assert(!dm_io_read(cache, 0, FileSize, ReadSize, block, ReadSize));
         int hit = 0;
         for (int i = 0; i < 3000 && !hit; i++) {
             usleep(1000);
-            hit = dm_io_read(cache, 0, FileSize, ReadSize, block, ReadSize);
+            hit = dm_io_read(cache, 0, FileSize, 2 * ReadSize, block, ReadSize);
         }
-        assert(hit && !memcmp(block, source + ReadSize, ReadSize));
+        assert(hit && !memcmp(block, source + 2 * ReadSize, ReadSize));
 
         __block atomic_int errors;
         atomic_init(&errors, 0);
@@ -81,6 +82,7 @@ int main(void) {
         assert(cache);
         dm_io_test_fail(cache);
         assert(!dm_io_read(cache, 0, FileSize, 0, block, ReadSize));
+        assert(!dm_io_read(cache, 0, FileSize, ReadSize, block, ReadSize));
         for (int i = 0; i < 3000; i++) {
             dm_io_get_stats(cache, &stats);
             if (stats.failures) break;
