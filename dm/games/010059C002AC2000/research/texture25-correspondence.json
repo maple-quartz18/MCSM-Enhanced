@@ -1,0 +1,156 @@
+{
+  "archive": "MCSM_nx_Boot_txmesh.ttarch2",
+  "archive_offset_in_romfs": 110687,
+  "archive_size": 1366362,
+  "resource": "ui_boot_skydomeDayBlue.d3dtx",
+  "resource_size": 1048889,
+  "texture_offset_in_resource": 313,
+  "decoded_texture_offset": 2947802,
+  "decoded_texture_bytes": 1048576,
+  "nvn_texture_serial": 25,
+  "nvn_format": "RGBA_DXT5 (0x44)",
+  "metal_format": 134,
+  "dimensions": [
+    1024,
+    1024
+  ],
+  "nvn_storage_bytes": 1048576,
+  "linear_sha256": "0755b6b44bbd5ff07ae92dd914582b644623f55b8d0132a1aa3c8a249eb05545",
+  "swizzled_sha256": "f8363d2d2b130ecbdc8b067aca8392ff49f991d086ff9729ec493819b5d77213",
+  "compressed_chunks": [
+    {
+      "chunk": 44,
+      "offset": 439619,
+      "length": 6728,
+      "fully_covered": true
+    },
+    {
+      "chunk": 45,
+      "offset": 446347,
+      "length": 1404,
+      "fully_covered": true
+    },
+    {
+      "chunk": 46,
+      "offset": 447751,
+      "length": 1389,
+      "fully_covered": true
+    },
+    {
+      "chunk": 47,
+      "offset": 449140,
+      "length": 1334,
+      "fully_covered": true
+    },
+    {
+      "chunk": 48,
+      "offset": 450474,
+      "length": 1357,
+      "fully_covered": true
+    },
+    {
+      "chunk": 49,
+      "offset": 451831,
+      "length": 1388,
+      "fully_covered": true
+    },
+    {
+      "chunk": 50,
+      "offset": 453219,
+      "length": 1376,
+      "fully_covered": true
+    },
+    {
+      "chunk": 51,
+      "offset": 454595,
+      "length": 1399,
+      "fully_covered": true
+    },
+    {
+      "chunk": 52,
+      "offset": 455994,
+      "length": 3127,
+      "fully_covered": true
+    },
+    {
+      "chunk": 53,
+      "offset": 459121,
+      "length": 12049,
+      "fully_covered": true
+    },
+    {
+      "chunk": 54,
+      "offset": 471170,
+      "length": 10719,
+      "fully_covered": true
+    },
+    {
+      "chunk": 55,
+      "offset": 481889,
+      "length": 10911,
+      "fully_covered": true
+    },
+    {
+      "chunk": 56,
+      "offset": 492800,
+      "length": 11413,
+      "fully_covered": true
+    },
+    {
+      "chunk": 57,
+      "offset": 504213,
+      "length": 11491,
+      "fully_covered": true
+    },
+    {
+      "chunk": 58,
+      "offset": 515704,
+      "length": 10741,
+      "fully_covered": true
+    },
+    {
+      "chunk": 59,
+      "offset": 526445,
+      "length": 9727,
+      "fully_covered": true
+    },
+    {
+      "chunk": 60,
+      "offset": 536172,
+      "length": 9109,
+      "fully_covered": true
+    }
+  ],
+  "compressed_bytes": 105662,
+  "full_chunk_coverage": 17,
+  "first_archive_read_seconds": 0.4032,
+  "last_archive_read_seconds": 0.6342,
+  "live_probe": {
+    "module_build": "c030115577de4703e8bdcf85eccf440f",
+    "function": "tinfl_decompress",
+    "main_offset": "0x8dc474",
+    "matched_reads": [
+      {
+        "chunk": 44,
+        "archive_offset": 439619,
+        "compressed_bytes": 6728,
+        "read_time": 0.4997,
+        "decompress_time": 0.4998,
+        "input_address": "0x7ced9c7cf0",
+        "output_address": "0x7cee38d0a0",
+        "backtrace": "[dm] bt: main+0x340040 main+0x342178 main+0x3560dc sdk+0x883f0 sdk+0x8b344 dm_thread_enter+0x18"
+      },
+      {
+        "chunk": 60,
+        "archive_offset": 536172,
+        "compressed_bytes": 9109,
+        "read_time": 0.5019,
+        "decompress_time": 0.5022,
+        "input_address": "0x7ced99d4d0",
+        "output_address": "0x7cee3cd0a0",
+        "backtrace": "[dm] bt: main+0x340040 main+0x342178 main+0x3560dc sdk+0x883f0 sdk+0x8b344 dm_thread_enter+0x18"
+      }
+    ],
+    "note": "A second execution; memory addresses and texture serials differ from the byte-for-byte capture. Match uses the most recent recorded file read, input pointer, compressed offset and chunk length."
+  }
+}
