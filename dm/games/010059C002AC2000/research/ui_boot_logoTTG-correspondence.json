@@ -1,0 +1,38 @@
+{
+  "resource": "ui_boot_logoTTG.d3dtx",
+  "archive_offset_in_romfs": 110687,
+  "decoded_texture_offset": 2184925,
+  "decoded_texture_bytes": 262144,
+  "dimensions": [
+    512,
+    512
+  ],
+  "linear_sha256": "47ee7611ecdc9e8a2ccba57cdedbcb7e5747e8b2b766ffec0a4892c3f205e88f",
+  "compressed_chunks": [
+    {
+      "chunk": 33,
+      "offset": 239627,
+      "length": 3444
+    },
+    {
+      "chunk": 34,
+      "offset": 243071,
+      "length": 3716
+    },
+    {
+      "chunk": 35,
+      "offset": 246787,
+      "length": 3002
+    },
+    {
+      "chunk": 36,
+      "offset": 249789,
+      "length": 3668
+    },
+    {
+      "chunk": 37,
+      "offset": 253457,
+      "length": 12521
+    }
+  ]
+}

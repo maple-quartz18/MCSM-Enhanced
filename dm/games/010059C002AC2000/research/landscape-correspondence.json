@@ -1,0 +1,93 @@
+{
+  "resource": "ui_boot_landscape.d3dtx",
+  "archive_offset_in_romfs": 110687,
+  "decoded_texture_offset": 864147,
+  "linear_sha256": "f7402afd633b96bdd74360c35dec5727dd7565dce3941b5d3c215b076bd90e61",
+  "compressed_chunks": [
+    {
+      "chunk": 13,
+      "offset": 85409,
+      "length": 2421
+    },
+    {
+      "chunk": 14,
+      "offset": 87830,
+      "length": 155
+    },
+    {
+      "chunk": 15,
+      "offset": 87985,
+      "length": 155
+    },
+    {
+      "chunk": 16,
+      "offset": 88140,
+      "length": 1379
+    },
+    {
+      "chunk": 17,
+      "offset": 89519,
+      "length": 7432
+    },
+    {
+      "chunk": 18,
+      "offset": 96951,
+      "length": 13128
+    },
+    {
+      "chunk": 19,
+      "offset": 110079,
+      "length": 23956
+    },
+    {
+      "chunk": 20,
+      "offset": 134035,
+      "length": 26822
+    },
+    {
+      "chunk": 21,
+      "offset": 160857,
+      "length": 4545
+    },
+    {
+      "chunk": 22,
+      "offset": 165402,
+      "length": 155
+    },
+    {
+      "chunk": 23,
+      "offset": 165557,
+      "length": 155
+    },
+    {
+      "chunk": 24,
+      "offset": 165712,
+      "length": 155
+    },
+    {
+      "chunk": 25,
+      "offset": 165867,
+      "length": 232
+    },
+    {
+      "chunk": 26,
+      "offset": 166099,
+      "length": 13286
+    },
+    {
+      "chunk": 27,
+      "offset": 179385,
+      "length": 24958
+    },
+    {
+      "chunk": 28,
+      "offset": 204343,
+      "length": 23322
+    },
+    {
+      "chunk": 29,
+      "offset": 227665,
+      "length": 6241
+    }
+  ]
+}

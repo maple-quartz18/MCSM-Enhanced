@@ -1,0 +1,23 @@
+{
+  "resource": "ui_boot_autoSaving.d3dtx",
+  "archive_offset_in_romfs": 110687,
+  "decoded_texture_offset": 71700,
+  "decoded_texture_bytes": 65536,
+  "dimensions": [
+    256,
+    256
+  ],
+  "linear_sha256": "f46602785cb2d2e2cafece693f7449123f5e56b6f5486d41a8b5e2167e422c5f",
+  "compressed_chunks": [
+    {
+      "chunk": 1,
+      "offset": 3131,
+      "length": 4214
+    },
+    {
+      "chunk": 2,
+      "offset": 7345,
+      "length": 3690
+    }
+  ]
+}

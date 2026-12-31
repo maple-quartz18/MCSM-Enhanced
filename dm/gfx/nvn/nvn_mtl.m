@@ -82,6 +82,7 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
 #include "../../host/dm.h"
 #include "../../host/front_mac_present.h"
+#include "../tex/mcsm_direct_layout.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
 #include <mach-o/dyld.h>
@@ -8310,6 +8311,7 @@ static NSMutableArray *g_up_texs, *g_up_views;   // Targets and temporary intege
 static id<MTLBuffer> g_up_block;
 static size_t g_up_block_off, g_up_block_size;
 static NSMutableArray *g_up_keep;
+static uint64_t g_up_chapter_trace_serial;
 // Limit overflow staging per batch. The three upload slots bound in-flight
 // batches through staging retirement; up_begin publishes queued commits before waiting for a slot. A single
 // texture larger than the budget gets its own block (uploads are not tiled here).
@@ -8363,6 +8365,8 @@ static void up_flush(void) {
     NSArray *dsts = targets.allObjects;
     static int lost_at = -2; static uint64_t batch_n; if (lost_at == -2) { const char *e = getenv("DM_TEST_UP_LOST"); lost_at = e ? atoi(e) : -1; } int fake_lost = dsts.count && lost_at > 0 && (int)++batch_n == lost_at;
     MTL4CommitOptions *o = [MTL4CommitOptions new];
+    uint64_t chapter_serial = g_up_chapter_trace_serial;
+    g_up_chapter_trace_serial = 0;
     atomic_fetch_add(&g_up_pending, 1);
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         if (f.error) { MLOG("[RED] upload command buffer execution error: %s", f.error.description.UTF8String); res_top_once(f.error); gpu_lost_check(f.error, "upload"); }
@@ -8373,7 +8377,12 @@ static void up_flush(void) {
             MLOG("%supload command buffer dropped: the %lu textures of this batch are marked unwritten and re-uploaded on next use (%d awaiting re-upload)", fake_lost ? "DM_TEST_UP_LOST: " : "", (unsigned long)dsts.count, n);
         }
         double g0 = f.GPUStartTime, g1 = f.GPUEndTime;
-        if (gpu_time_valid(g0, g1)) atomic_fetch_add(&g_upload_gpu_ns, (uint64_t)((g1 - g0) * 1e9));
+        if (gpu_time_valid(g0, g1)) {
+            atomic_fetch_add(&g_upload_gpu_ns, (uint64_t)((g1 - g0) * 1e9));
+            if (chapter_serial)
+                MLOG("MCSM chapter timing: ser=%llu upload-batch-GPU=%.3fms",
+                     (unsigned long long)chapter_serial, (g1-g0)*1000);
+        }
         @autoreleasepool { [views removeAllObjects]; }   // upload-only integer views share their targets' residency
         if (staging.count) {
             // Keep the slot busy through retirement to bound staging memory during a burst.
@@ -8970,17 +8979,19 @@ static unsigned g_bc3_first_next;
 static int bc3_first_enabled(void) { const char *e = getenv("DM_NVN_BC3_FIRST_UPLOAD"); return e ? !strcmp(e, "1") : !strcmp(DM_GAME_ID, "010059C002AC2000"); }
 void mtl_tex_capture_bc3_write(const tex_t *t, const uint8_t *src, size_t row, void *staging, size_t offset) {
     if (!bc3_first_enabled() || !src || !t->mem || !t->serial || t->d.target != NVN_TEXTURE_TARGET_2D ||
-        t->d.format != NVN_FORMAT_RGBA_DXT5 || t->d.width != 1024 || t->d.height != 1024 ||
+        t->d.format != NVN_FORMAT_RGBA_DXT5 ||
         t->d.depth != 1 || t->d.levels != 1 || t->d.flags || t->d.samples > 1 ||
-        t->L.size != BC3_FIRST_BYTES || row != 4096 || (t->pool && nvn_sparse_pool(t->pool))) return;
-    uint8_t *linear = NULL, *swizzled = malloc(BC3_FIRST_BYTES);
+        !t->L.size || t->L.size > BC3_FIRST_BYTES || row != ((size_t)t->d.width+3)/4*16 ||
+        t->L.size != row * (((size_t)t->d.height+3)/4) || (t->pool && nvn_sparse_pool(t->pool))) return;
+    size_t bytes = t->L.size;
+    uint8_t *linear = NULL, *swizzled = malloc(bytes);
     if (!swizzled) return;
     if (!staging) {
-        linear = malloc(BC3_FIRST_BYTES);
+        linear = malloc(bytes);
         if (!linear) { free(swizzled); return; }
-        memcpy(linear, src, BC3_FIRST_BYTES);
+        memcpy(linear, src, bytes);
     }
-    if (nvn_swizzle(&t->d, 0, 0, staging ? src : linear, 4096, swizzled) || memcmp(swizzled, t->mem, BC3_FIRST_BYTES)) {
+    if (nvn_swizzle(&t->d, 0, 0, staging ? src : linear, row, swizzled) || memcmp(swizzled, t->mem, bytes)) {
         free(linear); free(swizzled); return;
     }
     void *gpu;
@@ -8988,16 +8999,30 @@ void mtl_tex_capture_bc3_write(const tex_t *t, const uint8_t *src, size_t row, v
         gpu = (void *)CFRetain(staging);
     } else {
         extern void dm_resource_track_range(const void *,size_t);
-        dm_resource_track_range(src, BC3_FIRST_BYTES);
-        gpu = dm_mcsm_gather_submit(src, linear, BC3_FIRST_BYTES);
+        dm_resource_track_range(src, bytes);
+        gpu = dm_mcsm_gather_submit(src, linear, bytes);
     }
     pthread_mutex_lock(&g_bc3_first_mu);
-    unsigned slot = g_bc3_first_next++ % BC3_FIRST_SLOTS;
-    for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++) if (g_bc3_first[i].serial == t->serial) { slot = i; break; }
+    unsigned slot = BC3_FIRST_SLOTS;
+    for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++)
+        if (g_bc3_first[i].serial == t->serial) { slot = i; break; }
+    if (slot == BC3_FIRST_SLOTS) {
+        for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++) {
+            unsigned candidate = g_bc3_first_next++ % BC3_FIRST_SLOTS;
+            bc3_first *entry = &g_bc3_first[candidate];
+            if (!entry->gpu || entry->linear || staging) { slot = candidate; break; }
+        }
+    }
+    if (slot == BC3_FIRST_SLOTS) {
+        pthread_mutex_unlock(&g_bc3_first_mu);
+        free(linear); free(swizzled);
+        if (gpu) CFRelease(gpu);
+        return;
+    }
     free(g_bc3_first[slot].linear); free(g_bc3_first[slot].swizzled);
     if (g_bc3_first[slot].gpu) CFRelease(g_bc3_first[slot].gpu);
     g_bc3_first[slot] = (bc3_first){t->serial, t->mem, t->d, linear, swizzled, gpu, offset};
-    if (getenv("DM_MCSM_GPU_INFLATE_TRACE")) MLOG("MCSM GPU inflate texture source ser=%llu linear=%p pool=%p bytes=%u", (unsigned long long)t->serial, src, t->mem, BC3_FIRST_BYTES);
+    if (getenv("DM_MCSM_GPU_INFLATE_TRACE")) MLOG("MCSM GPU inflate texture source ser=%llu linear=%p pool=%p bytes=%zu", (unsigned long long)t->serial, src, t->mem, bytes);
     pthread_mutex_unlock(&g_bc3_first_mu);
 }
 static uint8_t *bc3_first_take(const tex_t *t, void **gpu, size_t *offset) {
@@ -9006,7 +9031,7 @@ static uint8_t *bc3_first_take(const tex_t *t, void **gpu, size_t *offset) {
     for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++) {
         bc3_first *c = &g_bc3_first[i];
         if (c->serial != t->serial) continue;
-        if (c->mem == t->mem && !memcmp(&c->desc, &t->d, sizeof t->d) && !memcmp(c->swizzled, t->mem, BC3_FIRST_BYTES)) {
+        if (c->mem == t->mem && !memcmp(&c->desc, &t->d, sizeof t->d) && !memcmp(c->swizzled, t->mem, t->L.size)) {
             linear = c->linear; c->linear = NULL;
             if (gpu) { *gpu=c->gpu; c->gpu=NULL; *offset=c->offset; }
         }
@@ -9074,10 +9099,47 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         total += (size_t)((w + bw - 1) / bw) * mbpb * ((h + bh - 1) / bh) * z * n;
     }
     g_bp_up_bytes += total;
+    if (!strcmp(DM_GAME_ID, "010059C002AC2000") && stamp && !prev && !need &&
+        !sparse && !linear && t->d.target == NVN_TEXTURE_TARGET_2D &&
+        t->d.format == NVN_FORMAT_RGBA_DXT1 && mt.pixelFormat == MTLPixelFormatBC1_RGBA &&
+        t->d.width == 64 && t->d.height == 64 && t->d.depth == 1 &&
+        d.mipmapLevelCount == MCSM_CHAPTER_MIPS && t->d.levels == MCSM_CHAPTER_MIPS) {
+        if (tex_cpu_wait(t)) { *stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); }
+        uint8_t snapshot[2728];
+        const uint8_t *pixels[MCSM_CHAPTER_MIPS];
+        size_t cursor = 0;
+        int valid = 1;
+        for (unsigned mip = 0; mip < MCSM_CHAPTER_MIPS; ++mip) {
+            unsigned width = 64u >> mip;
+            pixels[mip] = snapshot + cursor;
+            if (nvn_deswizzle(&t->d, mip, 0, t->mem, snapshot + cursor, width*2)) {
+                valid = 0;
+                break;
+            }
+            cursor += width*width/2;
+        }
+        void *ticket = valid ? dm_mcsm_chapter_mips(pixels) : NULL;
+        if (ticket) {
+            id<MTLBuffer> staging = CFBridgingRelease(ticket);
+            up_begin();
+            res_add(staging);
+            [g_up_keep addObject:staging];
+            for (unsigned mip = 0; mip < MCSM_CHAPTER_MIPS; ++mip) {
+                unsigned width = 64u >> mip;
+                up_blit_add(staging, mip*MCSM_CHAPTER_MIP_STRIDE, MCSM_CHAPTER_ROW,
+                            MCSM_CHAPTER_ROW*(width/4), MTLSizeMake(width,width,1), mt, 0, mip);
+            }
+            [g_up_texs addObject:mt];
+            if (getenv("DM_MCSM_TEXTURE_TRACE")) g_up_chapter_trace_serial = t->serial;
+            if (!g_cb) up_flush();
+            MLOG("MCSM chapter mip upload: ser=%llu levels=%u", (unsigned long long)t->serial, MCSM_CHAPTER_MIPS);
+            return mt;
+        }
+    }
     if (bc3_first_enabled() && stamp && !prev && !need && !sparse && !linear && !rb_shift && !rgb3 &&
         t->d.target == NVN_TEXTURE_TARGET_2D && t->d.format == NVN_FORMAT_RGBA_DXT5 &&
-        t->d.width == 1024 && t->d.height == 1024 && t->d.depth == 1 && t->d.levels == 1 &&
-        t->L.size == BC3_FIRST_BYTES && total == BC3_FIRST_BYTES) {
+        t->d.depth == 1 && t->d.levels == 1 &&
+        total && total <= BC3_FIRST_BYTES && t->L.size == total) {
         if (tex_cpu_wait(t)) { *stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); }
         void *gpu_ptr=NULL;
         size_t stg_off = 0;
@@ -9094,7 +9156,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 memcpy((uint8_t *)stg.contents + stg_off, linear_bytes, total);
             }
             free(linear_bytes);
-            up_blit_add(stg, stg_off, 4096, total, MTLSizeMake(1024, 1024, 1), mt, 0, 0);
+            up_blit_add(stg, stg_off, ((size_t)t->d.width+3)/4*16, total, MTLSizeMake(t->d.width, t->d.height, 1), mt, 0, 0);
             [g_up_texs addObject:mt];
             static _Atomic unsigned hits; unsigned n = atomic_fetch_add(&hits, 1) + 1;
             if (n <= 20) MLOG("BC3 first upload from WriteTexels snapshot ser=%llu (%u)", (unsigned long long)t->serial, n);

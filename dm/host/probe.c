@@ -112,7 +112,7 @@ static void probe_dump_once(void) {
 extern void dm_mcsm_deflate_entry(void);
 extern void dm_mcsm_tinfl_entry(void);
 static uint64_t g_mcsm_deflate_at, g_mcsm_tinfl_at;
-static uint64_t mcsm_helper, mcsm_async_return, mcsm_original_helper;
+static uint64_t mcsm_helper, mcsm_async_return, mcsm_original_helper, mcsm_chapter_copy;
 // Signal-handler-safe, bounded set of observed decompression job addresses.
 // Addresses may be reused: records remain candidates, not lifetime proof.
 static uint64_t g_resource_submit_at, g_resource_perform_at, g_resource_signal_at, g_resource_release_at;
@@ -156,15 +156,20 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     if (pc == g_mcsm_tinfl_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_tinfl_entry; return 1; }
     if (pc == g_mcsm_deflate_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_deflate_entry; return 1; }
+    if (pc && pc == mcsm_chapter_copy) {
+        uc->uc_mcontext->__ss.__lr = pc + 4;
+        uc->uc_mcontext->__ss.__pc = (uintptr_t)dm_mcsm_chapter_copy_entry;
+        return 1;
+    }
     if (pc && pc == mcsm_helper) {
         _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
         // Restrict the stack/ABI adapter to the verified async caller. All
         // other reads continue directly at the saved first instruction.
         ss->__pc = mcsm_original_helper;
-        if (ss->__lr == mcsm_async_return && (uint32_t)ss->__x[1] == MCSM_TEXTURE_BYTES &&
+        if (ss->__lr == mcsm_async_return &&
             (uint32_t)ss->__x[4] == 65536 && ss->__x[6] &&
-            ((ss->__x[2] == 44 && ss->__x[5] == MCSM_DIRECT_PAGE_OFFSET) ||
-             (ss->__x[2] == 174 && ss->__x[5] == MCSM_TITLE_PAGE_OFFSET))) {
+            (dm_mcsm_texture_range_matches((unsigned)ss->__x[2], (unsigned)ss->__x[5], (unsigned)ss->__x[1], NULL, NULL) ||
+             (ss->__x[1] == 2728 && dm_mcsm_chapter_range((unsigned)ss->__x[2], (unsigned)ss->__x[5], NULL, NULL, NULL)))) {
             ss->__x[17] = mcsm_original_helper;
             ss->__pc = (uint64_t)dm_mcsm_texture_read_entry;
         }
@@ -513,6 +518,8 @@ void probe_install(void) {
                             mcsm_original_helper = (uintptr_t)g_probe[g_nprobe-1].slot;
                             mcsm_async_return = (uintptr_t)g_mod[k].base + MCSM_ASYNC_READ_RETURN;
                             mcsm_helper = (uintptr_t)g_mod[k].base + MCSM_READ_HELPER;
+                            probe_add(&g_mod[k], MCSM_CHAPTER_COPY, -1, NULL);
+                            mcsm_chapter_copy = (uintptr_t)g_mod[k].base + MCSM_CHAPTER_COPY;
                             LOG("MCSM transfer: native texture job adapter enabled");
                         } else LOG("MCSM transfer: guest ABI mismatch, retaining original requests");
                     }
@@ -556,7 +563,8 @@ void probe_install(void) {
                 if (deref && *e3 == '+') post = strtol(e3 + 1, 0, 16);
             }
             char *qm = strchr(c + 1, '?'), *bang = strchr(c + 1, '!');
-            if (mcsm_helper && (uintptr_t)m->base + strtoull(c+1,0,16) == mcsm_helper) {
+            uint64_t requested = (uintptr_t)m->base + strtoull(c+1,0,16);
+            if (requested == mcsm_helper || requested == mcsm_chapter_copy) {
                 LOG("MCSM transfer: read helper already hooked, skipping duplicate probe");
                 continue;
             }

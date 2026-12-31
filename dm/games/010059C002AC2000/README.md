@@ -4,7 +4,7 @@ Version 1.0.0 uses Telltale Tool, FMOD, SDK 0.12.17 and NVN. See [the profile](g
 
 The scene-motion provider applies only to main build `c030115577de4703e8bdcf85eccf440f`. Unregistered builds, missing build IDs and the Season Two profile retain the general rendering path.
 
-The [resource manager research](RESOURCE_MANAGER.md) records archive indexing, job results, cache ownership and the limits of the current diagnostics. The [GPU DEFLATE path](../../gfx/tex/DEFLATE_GPU.md) batches 17 pages per texture for the day sky and title. Each texture uses the original job handle and a Metal buffer for the NVN upload. On an isolated-save Mac run, both guest pixel locks kept their initial contents. Both GPU and forced CPU recovery readbacks matched the archive byte for byte. The tinfl takeover is build-gated and validated against the guest at startup. Full gameplay, general archive coverage and performance remain open.
+The [resource manager research](RESOURCE_MANAGER.md) records archive indexing, job results, cache ownership and the limits of the current diagnostics. The [GPU DEFLATE path](../../gfx/tex/DEFLATE_GPU.md) batches verified pages for the day sky, title, landscape, Telltale logo and autosave icon. Each texture uses the original job handle and a Metal buffer for the NVN upload. On an isolated-save Mac run, the guest pixel locks kept their initial contents. GPU and forced CPU recovery readbacks matched the archive byte for byte. The tinfl takeover is build-gated and validated against the guest at startup. Full gameplay, general archive coverage and performance remain open.
 
 ## Mac camera reprojection
 

@@ -9,7 +9,7 @@
 typedef struct { uint32_t src, src_size, dst, dst_cap; } Job;
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 6 && argc != 11) { fprintf(stderr, "usage: %s shader input jobs expected status [texture_offset romfs start offsets page_offset]\n", argv[0]); return 2; }
+        if (argc != 6 && argc != 12) { fprintf(stderr, "usage: %s shader input jobs expected status [texture_offset romfs start offsets page_offset width]\n", argv[0]); return 2; }
         NSError *error = nil;
         NSString *source = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&error];
         NSData *input=[NSData dataWithContentsOfFile:@(argv[2])], *jobs=[NSData dataWithContentsOfFile:@(argv[3])];
@@ -30,7 +30,7 @@ int main(int argc, const char **argv) {
         id<MTLIOCommandBuffer> io=[ioqueue commandBuffer]; id<MTLSharedEvent> ready=[dev newSharedEvent];
         if(!file || !ioqueue || !io || !ready || !in) return 1;
         __block atomic_int failed; atomic_init(&failed,0);
-        if (argc == 11) {
+        if (argc == 12) {
             id<MTLIOFileHandle> game=[dev newIOFileHandleWithURL:[NSURL fileURLWithPath:@(argv[7])] error:&error];
             if (!game) return 1;
             NSUInteger start=(NSUInteger)strtoull(argv[8],NULL,10); const Job *j=jobs.bytes;
@@ -63,10 +63,11 @@ int main(int argc, const char **argv) {
                 fprintf(stderr,"case %u status %d expected %d or bytes differ\n",i,actual[i],want[i]); return 1;
             }
         }
-        if (argc == 11) {
-            size_t texoff=(size_t)strtoull(argv[6],NULL,10), bytes=1048576;
+        if (argc == 12) {
+            size_t width=strtoul(argv[11],NULL,10), row=width*4, bytes=width*width;
+            size_t texoff=(size_t)strtoull(argv[6],NULL,10);
             if (texoff % 256 || texoff > expect.length || bytes > expect.length-texoff) return 2;
-            MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA width:1024 height:1024 mipmapped:NO];
+            MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA width:width height:width mipmapped:NO];
             td.storageMode=MTLStorageModePrivate; td.usage=MTLTextureUsageShaderRead;
             id<MTLTexture> tex=[dev newTextureWithDescriptor:td];
             id<MTLBuffer> readback=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -87,17 +88,17 @@ int main(int argc, const char **argv) {
                 [gather dispatchThreads:MTLSizeMake(n,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; [gather endEncoding];
                 offset+=n; dest+=n; remaining-=n; part=65536; pieces++;
             }
-            if(pieces!=17) return 1;
+            if(pieces!=n-(unsigned)strtoul(argv[8],NULL,10)) return 1;
             id<MTLBlitCommandEncoder> blit=[copy blitCommandEncoder]; if(!blit) return 1;
-            [blit copyFromBuffer:assembled sourceOffset:0 sourceBytesPerRow:4096 sourceBytesPerImage:bytes sourceSize:MTLSizeMake(1024,1024,1)
+            [blit copyFromBuffer:assembled sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:bytes sourceSize:MTLSizeMake(width,width,1)
                         toTexture:tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-            [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(1024,1024,1)
-                         toBuffer:readback destinationOffset:0 destinationBytesPerRow:4096 destinationBytesPerImage:bytes];
+            [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(width,width,1)
+                         toBuffer:readback destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:bytes];
             [blit endEncoding]; [copy commit]; [copy waitUntilCompleted];
             if (copy.status!=MTLCommandBufferStatusCompleted || memcmp(readback.contents,(const char*)expect.bytes+texoff,bytes)) {
                 fprintf(stderr,"GPU-decoded BC3 texture readback mismatch\n"); return 1;
             }
-            puts("GPU-decoded game pages → 17-piece GPU gather → private Metal texture → readback: 1048576 bytes identical");
+            puts("GPU-decoded game pages → GPU gather → private Metal texture → readback matches");
         }
         printf("Metal I/O → GPU raw-DEFLATE: %u cases passed\n",n); return 0;
     }

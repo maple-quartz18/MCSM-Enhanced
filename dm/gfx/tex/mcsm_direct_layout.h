@@ -3,8 +3,8 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
-#define MCSM_DIRECT_PAGE_OFFSET 64218u
-#define MCSM_TITLE_PAGE_OFFSET 32394u
+unsigned dm_mcsm_texture_range_matches(unsigned block, unsigned offset, unsigned bytes,
+                                       unsigned *width, unsigned *height);
 enum { MCSM_TEXTURE_BYTES = 1048576, MCSM_TEXTURE_PAGES = 17 };
 
 // A reservation follows the game's container job. Its destructor drops the
@@ -24,3 +24,16 @@ typedef struct {
 } dm_mcsm_payload;
 dm_mcsm_payload dm_mcsm_transfer_take(const void *texture, uint64_t serial,
                                       const void *destination);
+
+// NVN's current linear snapshots for the chapter mip upload. A successful
+// match returns a retained buffer with one 256-byte pitched plane per mip.
+enum { MCSM_CHAPTER_MIPS = 5, MCSM_CHAPTER_MIP_STRIDE = 4096, MCSM_CHAPTER_ROW = 256 };
+void *dm_mcsm_chapter_mips(const uint8_t *const pixels[MCSM_CHAPTER_MIPS]);
+
+int dm_mcsm_chapter_offer(const void *texture, uint64_t serial, unsigned mip,
+                          uint8_t *destination, const uint8_t *source, size_t bytes);
+dm_mcsm_payload dm_mcsm_chapter_take(const void *texture, uint64_t serial, unsigned mip,
+                                    const void *destination);
+
+int dm_mcsm_chapter_range(unsigned block, unsigned offset, unsigned *archive_size, unsigned *archive_pages, const char **archive);
+const uint8_t *dm_mcsm_chapter_read_output(const void *job);

@@ -2377,7 +2377,7 @@ int main(void) {
                 nvn_swizzle(&tt->d, 0, (unsigned)z, lin, lp, want); (void)lr;
                 NVNtextureView vw; P(nvnTextureViewSetDefaults)(&vw); P(nvnTextureViewSetLayers)(&vw, z, 1);
                 NVNcopyRegion rg = {x, y, 0, w, h, 1};
-                write_texels(tt, cs[c].layers > 1 ? (const view_t *)&vw : NULL, &rg, src, 0, 0);
+                write_texels(tt, cs[c].layers > 1 ? (const view_t *)&vw : NULL, &rg, src, 0, 0, NULL);
                 n++; if (memcmp(want, wtmem, tt->L.size)) bad++;
             }
             P(nvnTextureFinalize)(&t);
@@ -2566,7 +2566,7 @@ int main(void) {
             if (cs[c].kind == 0) STORE_RUN(P(nvnCommandBufferSetCopyRowStride)(&cb, (ptrdiff_t)row); P(nvnCommandBufferSetCopyImageStride)(&cb, (ptrdiff_t)img);
                                            P(nvnCommandBufferCopyBufferToTexture)(&cb, (NVNbufferAddress)bsrc, (const NVNtexture *)t, &v, r, 0));
             else if (cs[c].kind == 1) STORE_RUN(P(nvnCommandBufferCopyTextureToTexture)(&cb, &tv[2], NULL, &sr, (const NVNtexture *)t, &v, r, 0));
-            else write_texels(t, NULL, r, src, row, img);
+            else write_texels(t, NULL, r, src, row, img, NULL);
             n++; if (memcmp(want, vmem, sizeof vmem)) { bad++; printf("3D case %u differs\n", c); }
         }
         EXPECT("copies into 3D textures stored slice by slice, byte-identical to a level round trip (5 cases)", 0, bad); EXPECT("3D copy store case count", 5, n);

@@ -1,0 +1,122 @@
+[
+  {
+    "name": "obj_paintingOrderStoneA",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 0,
+    "layer": 0,
+    "width": 64,
+    "height": 64,
+    "logical_offset": 252637686,
+    "sha256": "715a6c49b0e6c5afebfd28bd8239f444d4a592886d1976570a857581cfa65981"
+  },
+  {
+    "name": "obj_paintingOrderStoneA",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 1,
+    "layer": 0,
+    "width": 32,
+    "height": 32,
+    "logical_offset": 252637174,
+    "sha256": "8b5f4ba91ce4d93d769bf2cf2905a883fe28379e314a83f15d157a0604017cf2"
+  },
+  {
+    "name": "obj_paintingOrderStoneA",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 2,
+    "layer": 0,
+    "width": 16,
+    "height": 16,
+    "logical_offset": 252637046,
+    "sha256": "34426ca8f739c7333a866886cffc11bf262ef8053fb11808d79dd688f680fad0"
+  },
+  {
+    "name": "obj_paintingOrderStoneA",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 3,
+    "layer": 0,
+    "width": 8,
+    "height": 8,
+    "logical_offset": 252637014,
+    "sha256": "e063471dbeac653e48751971b739bda68f50bc0faf6b860a283b31cdc8f94da7"
+  },
+  {
+    "name": "obj_paintingOrderStoneA",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 4,
+    "layer": 0,
+    "width": 4,
+    "height": 4,
+    "logical_offset": 252637006,
+    "sha256": "73766643777da26c7922d3dc2d357fd74a448c5fc192d91d4be9fc0682e80934"
+  },
+  {
+    "name": "skM0_chicken",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 0,
+    "layer": 0,
+    "width": 64,
+    "height": 64,
+    "logical_offset": 351444142,
+    "sha256": "f7ad70bef9d22ffa214587efd82f8ffcb9adf86f2020da239dbe51430077beab"
+  },
+  {
+    "name": "skM0_chicken",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 1,
+    "layer": 0,
+    "width": 32,
+    "height": 32,
+    "logical_offset": 351443630,
+    "sha256": "dcf9cce4e19b9fc6279425af3befde5c9332798abd489ac3806e68f9312f25b2"
+  },
+  {
+    "name": "skM0_chicken",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 2,
+    "layer": 0,
+    "width": 16,
+    "height": 16,
+    "logical_offset": 351443502,
+    "sha256": "15dee0b8898c80d6d9ac68515498674e853b8630a659879e49d1b66483aaa759"
+  },
+  {
+    "name": "skM0_chicken",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 3,
+    "layer": 0,
+    "width": 8,
+    "height": 8,
+    "logical_offset": 351443470,
+    "sha256": "932d15c4a7a4cbb2873349657aab160ee67433b4581287106031cc12115d671c"
+  },
+  {
+    "name": "skM0_chicken",
+    "archive": "MCSM_nx_Minecraft101_txmesh.ttarch2",
+    "format": "BC1",
+    "levels": 5,
+    "mip": 4,
+    "layer": 0,
+    "width": 4,
+    "height": 4,
+    "logical_offset": 351443462,
+    "sha256": "51c5bcc26e40525f57dcdd5eae18edb2c4d769680a7fdf2669166b1b4ca0355f"
+  }
+]

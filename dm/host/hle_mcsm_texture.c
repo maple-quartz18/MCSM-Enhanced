@@ -3,6 +3,7 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX && defined(__aarch64__)
 #include "mcsm_texture_read.h"
+#include "hle.h"
 #include "../gfx/nvn/nvn_obj.h"
 #include "../gfx/tex/mcsm_direct_layout.h"
 #include <stddef.h>
@@ -68,6 +69,7 @@ static uint32_t field(const void *p, size_t offset) {
 TASK_ENTRY(texture_perform, void *, (container_task *, void *));
 TASK_ENTRY(texture_destroy, void, (container_task *));
 TASK_ENTRY(texture_delete, void, (container_task *));
+TASK_ENTRY(texture_output, stream_op *, (container_task *));
 #undef TASK_ENTRY
 
 // The scheduler runs this method after the file job. Publish the final
@@ -85,13 +87,30 @@ static void *texture_perform(container_task *task, void *thread) {
     const stream_op *read = (const stream_op *)((const uint8_t *)child + 0x80);
     if (read->transferred != read->length ||
         !dm_mcsm_transfer_complete(task, read->destination, read->transferred)) goto failed;
-    task->op.transferred = MCSM_TEXTURE_BYTES;
+    task->op.transferred = task->op.length;
     task->result = 0;
     return NULL;
 failed:
     LOG("[RED] MCSM transfer: incomplete compressed read or decode failure");
     task->result = 2; // the ReadJob's I/O failure result
     return NULL;
+}
+
+static stream_op *texture_output(container_task *task) {
+    const void *caller = dm_bigstack_caller(__builtin_return_address(0));
+    if (caller == main_base + 0xf3534) {
+        const uint8_t *pixels = dm_mcsm_chapter_read_output(task);
+        if (pixels) {
+            // The callback reads this descriptor before invoking another
+            // output method. The task continues to own its original buffer.
+            static _Thread_local stream_op descriptor;
+            descriptor = task->op;
+            descriptor.destination = (uint8_t *)pixels;
+            LOG("MCSM chapter read: GPU aggregate delivered (%u bytes)", task->op.length);
+            return &descriptor;
+        }
+    }
+    return original->output(task);
 }
 
 static void texture_destroy(container_task *task) {
@@ -116,34 +135,46 @@ __asm__(".text\n.p2align 2\n.globl _dm_mcsm_file_async\n_dm_mcsm_file_async:\n"
 __attribute__((used)) static int texture_request(const void *stream, container_task *task,
                                                  const uint8_t *fp, unsigned block,
                                                  unsigned offset, const void *destination) {
+    unsigned width = 64, height = 64, archive_size = 1366362, archive_pages = 243;
+    const char *archive = "MCSM_nx_Boot_txmesh.ttarch2";
+    unsigned bytes = task->op.length;
+    unsigned pages = dm_mcsm_texture_range_matches(block, offset, bytes, &width, &height);
+    int chapter = !pages && bytes == 2728 &&
+        dm_mcsm_chapter_range(block, offset, &archive_size, &archive_pages, &archive);
+    if (chapter) pages = 1;
+    if (!pages) return 0;
+    if (chapter && getenv("DM_MCSM_TEXTURE_TRACE"))
+        LOG("MCSM chapter read: candidate block=%u offset=%u bytes=%u", block, offset, bytes);
+    unsigned row = ((width + 3) / 4) * 16;
     if (word(fp, 8) != (uintptr_t)main_base + 0xf33b8 || !destination || task->methods != original ||
-        !task->children || task->end != task->children + MCSM_TEXTURE_PAGES ||
-        task->op.allocator || task->op.destination != destination || field(task, 0x78) ||
-        task->op.length != MCSM_TEXTURE_BYTES || task->op.transferred) return 0;
+        !task->children || task->end != task->children + pages ||
+        (!chapter && task->op.allocator) || task->op.destination != destination || field(task, 0x78) ||
+        task->op.transferred) return 0;
     // AsyncRead saved its caller's x19 (the T3Texture) at fp-8.
     const uint8_t *texture = (const uint8_t *)word(fp-8, 0);
-    if (!texture || word(texture, 0x350) != (uintptr_t)stream || !texture[0x208] ||
-        word(texture, 0x300) != (uintptr_t)destination || field(texture, 0x308) != 4096 ||
-        field(texture, 0x30c) != MCSM_TEXTURE_BYTES || field(texture, 0x2f0) ||
-        field(texture, 0x2f4) != 1 || word(texture, 0x348) != task->op.offset) return 0;
+    if (!texture || word(texture, 0x350) != (uintptr_t)stream ||
+        field(texture, 0x2f0) || field(texture, 0x2f4) != (chapter ? 5 : 1) ||
+        word(texture, 0x348) != task->op.offset) return 0;
+    if (!chapter && (!texture[0x208] || word(texture, 0x300) != (uintptr_t)destination ||
+        field(texture, 0x308) != row || field(texture, 0x30c) != bytes)) return 0;
     const tex_t *nvn = (const tex_t *)(texture + 0x88);
     if (nvn->magic != MAGIC('T','E','X',0) || !nvn->mem || !nvn->serial ||
-        nvn->d.format != NVN_FORMAT_RGBA_DXT5 || nvn->d.target != NVN_TEXTURE_TARGET_2D ||
-        nvn->d.width != 1024 || nvn->d.height != 1024 || nvn->d.depth != 1 ||
-        nvn->d.levels != 1 || nvn->d.flags || nvn->d.samples > 1 ||
-        nvn->L.size != MCSM_TEXTURE_BYTES || (nvn->pool && nvn->pool->vp)) return 0;
+        nvn->d.format != (chapter ? NVN_FORMAT_RGBA_DXT1 : NVN_FORMAT_RGBA_DXT5) || nvn->d.target != NVN_TEXTURE_TARGET_2D ||
+        nvn->d.width != width || nvn->d.height != height || nvn->d.depth != 1 ||
+        nvn->d.levels != (chapter ? 5 : 1) || nvn->d.flags || nvn->d.samples > 1 ||
+        (!chapter && nvn->L.size != bytes) || (nvn->pool && nvn->pool->vp)) return 0;
 
     const uint8_t *impl = (const uint8_t *)word(stream, 0x30);
     uint64_t logical = (uint64_t)block * 65536 + offset;
     if (task->op.offset > logical || word(stream, 0x38) != logical - task->op.offset ||
         !impl || word(stream, 0) != (uintptr_t)main_base + 0x1837eb8 ||
         word(impl, 0x28) || field(impl, 0x30) || field(impl, 0x34) != 65536 ||
-        field(impl, 0x4c) != 244 || impl[0x60] || block > 243-MCSM_TEXTURE_PAGES) return 0;
+        field(impl, 0x4c) != archive_pages+1 || impl[0x60] || block > archive_pages-pages) return 0;
     const uint8_t *file = (const uint8_t *)word(impl, 0x10);
     const uint64_t *physical = (const uint64_t *)word(impl, 0x58);
     if (!file || !physical || word(file, 0) != (uintptr_t)main_base + 0x188a398 ||
         word(file, 0x68) || word(file, 0x70) ||
-        !dm_fs_matches_romfs_entry(word(file, 0x58), "MCSM_nx_Boot_txmesh.ttarch2", 1366362)) return 0;
+        !dm_fs_matches_romfs_entry(word(file, 0x58), archive, archive_size)) return 0;
     const void *async_read = (const void *)word((const void *)word(file, 0), 0x58);
     if (async_read != main_base + 0x9257c4) return 0;
 
@@ -175,11 +206,30 @@ __asm__(".text\n.p2align 2\n.globl _dm_mcsm_texture_read_entry\n_dm_mcsm_texture
         "ldp x6, x7, [sp,#48]\nldp x17, x30, [sp,#64]\nldr d0, [sp,#80]\n"
         "add sp, sp, #96\ncbz w9, 1f\nmov x0, #1\nret\n1: br x17\n");
 
+// Called in place of the contiguous callback copy, only at its build-checked
+// call site. The same callback immediately invokes InternalUnlock.
+__attribute__((used)) static void *chapter_copy(void *dst, const void *src, size_t length,
+                                               const uint8_t *texture) {
+    const tex_t *nvn = (const tex_t *)(texture + 0x88);
+    unsigned level = field(texture, 0x314);
+    if (texture[0x208] && word(texture, 0x300) == (uintptr_t)dst &&
+        nvn->magic == MAGIC('T','E','X',0) && nvn->mem && nvn->serial &&
+        nvn->d.format == NVN_FORMAT_RGBA_DXT1 && nvn->d.target == NVN_TEXTURE_TARGET_2D &&
+        nvn->d.width == 64 && nvn->d.height == 64 && nvn->d.depth == 1 &&
+        nvn->d.levels == MCSM_CHAPTER_MIPS &&
+        dm_mcsm_chapter_offer(nvn, nvn->serial, level, dst, src, length)) return dst;
+    typedef void *(*copy_fn)(void *, const void *, size_t);
+    return ((copy_fn)(main_base + 0xbc3758))(dst, src, length);
+}
+__asm__(".text\n.p2align 2\n.globl _dm_mcsm_chapter_copy_entry\n_dm_mcsm_chapter_copy_entry:\n"
+        "mov x3, x19\nadrp x16, _chapter_copy@PAGE\nadd x16, x16, _chapter_copy@PAGEOFF\n"
+        "b _dm_bigstack_enter\n");
+
 int dm_mcsm_texture_install(const module_t *m) {
     // Check every ABI boundary used here before hooking the mapped copy.
     static const struct { uint32_t off, code; } checks[] = {
         {0xf33b4,0xd63f0120}, {0xf33dc,0x94092e57}, {0xf3534,0x39482277},
-        {0xf35c0,0xf9400415}, {0xf3668,0x2a1703fa}, {0xf37a0,0x94098de3},
+        {MCSM_CHAPTER_COPY,0x942b4032}, {0xf3694,0x14000031}, {0xf35c0,0xf9400415}, {0xf3668,0x2a1703fa}, {0xf37a0,0x94098de3},
         {0x13c3b0,0xa9044ff4}, {0x13c3b4,0xa9057bfd}, {0x13c3b8,0x910143fd},
         {0x13c590,0xa908671a}, {0x13c5dc,0xaa1903e6}, {0x13c5e0,0x9400010c},
         {0x13c5ec,0x940000d3}, {0x13c628,0x94081afd}, {MCSM_READ_HELPER,0xfc190fe8},
@@ -198,7 +248,7 @@ int dm_mcsm_texture_install(const module_t *m) {
         (uintptr_t)original->output != (uintptr_t)main_base + 0x13e1bc) return 0;
     memcpy(texture_task.prefix, main_base + 0x1837f28, sizeof texture_task.prefix);
     texture_task.methods = (task_methods){texture_destroy_entry, texture_delete_entry,
-                                          texture_perform_entry, original->output};
+                                          texture_perform_entry, texture_output_entry};
     return 1;
 }
 #endif

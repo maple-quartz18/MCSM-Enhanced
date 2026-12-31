@@ -48,15 +48,11 @@ if a.romfs:
             assert len(raw)==65536
             cases.append((data,raw,65536))
     header=(here.parent/'tex/mcsm_deflate_allowlist.h').read_text()
-    table = re.findall(r'\{(\d+), \{([^}]+)\}, \{([^}]+)\}\}, // archive block (\d+)', header)
-    entries_by_chunk = {int(chunk): (index, length, src, dst)
-                        for index, (length, src, dst, chunk) in enumerate(table)}
-    assert len(entries_by_chunk) == len(table)
-    selected=[entries_by_chunk[c['chunk']] for c in evidence['compressed_chunks']]
-    first_page=selected[0][0]
-    entries=[row[1:] for row in selected]
-    assert [row[0] for row in selected]==list(range(first_page,first_page+len(selected)))
-    assert len(entries)==len(game_offsets)==17
+    table = re.findall(r'\{(\d+), \{([^}]+)\}, \{([^}]+)\}, \d+\}, // archive block (\d+)', header)
+    chunks = [c['chunk'] for c in evidence['compressed_chunks']]
+    first_page = next(i for i in range(len(table))
+                      if [int(row[3]) for row in table[i:i+len(chunks)]] == chunks)
+    entries = [row[:3] for row in table[first_page:first_page+len(chunks)]]
     for (length,src_hash,dst_hash),(data,raw,_) in zip(entries,cases[game_start:]):
         parse=lambda value: bytes(int(x.strip(),16) for x in value.split(','))
         assert int(length)==len(data) and parse(src_hash)==hashlib.sha256(data).digest()
@@ -78,17 +74,17 @@ with tempfile.TemporaryDirectory(prefix='mcsm-gpu-deflate-') as tmp:
     env=dict(os.environ,MTL_DEBUG_LAYER='1')
     args=[str(binary),str(here.parent/'msl/mcsm_deflate.metal'),*(str(tmp/name) for name in ('input','jobs','expected','status'))]
     if texture_offset is not None:
-        args.extend([str(texture_offset), str(a.romfs), str(game_start), ','.join(map(str,game_offsets)), str(pixel_offset)])
+        args.extend([str(texture_offset), str(a.romfs), str(game_start), ','.join(map(str,game_offsets)), str(pixel_offset), str(evidence.get("dimensions", [1024])[0])])
     subprocess.run(args,check=True,env=env)
     if game_start is not None:
-        pages=b''.join(raw for _,raw,_ in cases[game_start:]); texture=pages[pixel_offset:pixel_offset+1048576]
+        pages=b''.join(raw for _,raw,_ in cases[game_start:]); texture=pages[pixel_offset:pixel_offset+evidence.get("decoded_texture_bytes",1048576)]
         assert hashlib.sha256(texture).hexdigest() == evidence['linear_sha256']
         (tmp/'pages').write_bytes(pages); (tmp/'texture').write_bytes(texture)
         chunks = evidence['compressed_chunks']
         physical = [c['offset'] for c in chunks] + [chunks[-1]['offset'] + chunks[-1]['length']]
         packed = b''.join(data for data, _, _ in cases[game_start:])
         assert physical[-1] - physical[0] == len(packed)
-        (tmp/'batch').write_bytes(struct.pack('<18Q', *physical) + packed)
+        (tmp/'batch').write_bytes(struct.pack(f'<{len(physical)}Q', *physical) + packed)
         lifetime=tmp/'lifetime'
         subprocess.run(['clang','-O1','-Wall','-Werror','-fobjc-arc','-DDM_MCSM_PAGE_CACHE_TEST',
                         '-I'+str(here.parent.parent/'host'),'-I'+str(here.parent/'nvn/include'),

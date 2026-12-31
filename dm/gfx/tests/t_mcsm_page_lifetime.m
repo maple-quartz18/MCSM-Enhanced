@@ -48,7 +48,8 @@ static int cpu_page(uint8_t *dst, const uint32_t *capacity, const uint8_t *src, 
 }
 
 static void check_transfer(NSData *batch, NSData *texture, unsigned block, unsigned offset) {
-    uint64_t physical[MCSM_TEXTURE_PAGES+1];
+    unsigned pages = ((unsigned)texture.length + offset + 65535) / 65536;
+    uint64_t physical[pages+1];
     assert(batch.length > sizeof physical);
     memcpy(physical, batch.bytes, sizeof physical);
     const uint8_t *input = (const uint8_t *)batch.bytes + sizeof physical;
@@ -60,11 +61,11 @@ static void check_transfer(NSData *batch, NSData *texture, unsigned block, unsig
     unsetenv("DM_MCSM_DIRECT_GPU_TEST_FAIL");
     dm_mcsm_deflate_set_original((void *)cpu_page);
     // Any access to the original guest pixels on the successful path faults.
-    uint8_t *lock = mmap(NULL, MCSM_TEXTURE_BYTES, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    uint8_t *lock = mmap(NULL, texture.length, PROT_NONE, MAP_PRIVATE|MAP_ANON, -1, 0);
     assert(lock != MAP_FAILED);
-    physical[7]++;
+    physical[1]++;
     assert(!dm_mcsm_transfer_begin(&job, &other, 10, lock, block, offset, physical, &size));
-    physical[7]--;
+    physical[1]--;
     assert(!dm_mcsm_transfer_begin(&job, &other, 10, lock, block, offset+1, physical, &size));
     assert(dm_mcsm_transfer_begin(&job, &other, 10, lock, block, offset, physical, &size));
     assert(!dm_mcsm_transfer_begin(&job, &other, 10, lock, block, offset, physical, &size));
@@ -109,10 +110,10 @@ static void check_transfer(NSData *batch, NSData *texture, unsigned block, unsig
     assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)));
     fallback_started = resume_fallback = nil;
 
-    assert(!mprotect(lock, MCSM_TEXTURE_BYTES, PROT_READ|PROT_WRITE));
+    assert(!mprotect(lock, texture.length, PROT_READ|PROT_WRITE));
     cpu_calls = 0;
     assert(dm_mcsm_transfer_complete(&job, input, bytes));
-    assert(cpu_calls == MCSM_TEXTURE_PAGES && !memcmp(lock, texture.bytes, texture.length));
+    assert(cpu_calls == pages && !memcmp(lock, texture.bytes, texture.length));
     assert(!dm_mcsm_transfer_take(&other, 10, lock).buffer);
     dm_mcsm_transfer_end(&job);
     unsetenv("DM_MCSM_DIRECT_GPU_TEST_FAIL");
@@ -120,14 +121,14 @@ static void check_transfer(NSData *batch, NSData *texture, unsigned block, unsig
     // Failure in the last compressed page must not publish a partial result.
     NSMutableData *bad = [batch mutableCopy];
     uint8_t *broken = (uint8_t *)bad.mutableBytes + sizeof physical;
-    broken[physical[MCSM_TEXTURE_PAGES-1] - physical[0]] = 7;
+    broken[physical[pages-1] - physical[0]] = 7;
     memset(lock, 0xa5, texture.length);
     assert(dm_mcsm_transfer_begin(&job, &other, 11, lock, block, offset, physical, &size));
     assert(!dm_mcsm_transfer_complete(&job, broken, bytes));
     assert(!dm_mcsm_transfer_take(&other, 11, lock).buffer);
     for (size_t i=0; i<texture.length; ++i) assert(lock[i] == 0xa5);
     dm_mcsm_transfer_end(&job);
-    assert(!munmap(lock, MCSM_TEXTURE_BYTES));
+    assert(!munmap(lock, texture.length));
     puts("Container transfer: protected lock, exact identity, retirement, reuse, CPU recovery and bad input passed");
 }
 
@@ -137,9 +138,10 @@ int main(int argc,const char **argv) {
         unsigned first_page=(unsigned)strtoul(argv[4],NULL,10);
         shader_source=[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
         NSData *raw=[NSData dataWithContentsOfFile:@(argv[2])], *texture=[NSData dataWithContentsOfFile:@(argv[3])];
-        assert(shader_source && raw.length==17*65536 && texture.length==1048576);
+        assert(shader_source && raw.length && texture.length);
         check_transfer([NSData dataWithContentsOfFile:@(argv[5])], texture,
                        (unsigned)strtoul(argv[6],NULL,10), (unsigned)strtoul(argv[7],NULL,10));
+        if (texture.length != 1048576) return 0;
         // Replacing a chunk must find its existing slot even if an earlier
         // slot was vacated; otherwise the cache retains duplicate generations.
         assert(dm_mcsm_test_page_publish(first_page,raw.bytes));

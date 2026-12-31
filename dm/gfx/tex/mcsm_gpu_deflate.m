@@ -135,19 +135,44 @@ static id<MTLBuffer> gpu_decode(const uint8_t *src, uint32_t src_len, uint32_t o
         return out;
     }
 }
-typedef struct {
-    const char *name;
-    unsigned first_page, first_offset, archive_block, physical_start;
-    uint8_t digest[32];
-} texture_layout;
-static const texture_layout texture_layouts[] = {
-    {"ui_boot_skydomeDayBlue", 0, MCSM_DIRECT_PAGE_OFFSET, 44, 439619, {0x07,0x55,0xb6,0xb4,0x4b,0xbd,0x5f,0xf0,0x7a,0xe9,0x2d,0xd9,0x14,0x58,0x2b,0x64,0x46,0x23,0xf5,0x5b,0x8d,0x01,0x32,0xa1,0xaa,0x3c,0x8a,0x24,0x9e,0xb0,0x55,0x45}},
-    {"ui_boot_title", 17, MCSM_TITLE_PAGE_OFFSET, 174, 1084678, {0xb3,0x8c,0x4c,0xa7,0xfc,0xf6,0xf0,0x67,0xff,0x7c,0x79,0x46,0x77,0xe0,0x11,0x7c,0x28,0xad,0xa6,0xc2,0x70,0x1f,0x0a,0xb6,0x5c,0xf1,0x6d,0x8a,0xfc,0xab,0xb4,0xd7}},
-};
+// The boot path accepts validated single-level BC3 locks. The manifest
+// generator also describes observed chapter ranges and subresources.
+static int boot_texture_layout(unsigned i) {
+    return !strcmp(texture_layouts[i].archive, "MCSM_nx_Boot_txmesh.ttarch2") &&
+           texture_layouts[i].format == 0x44 && texture_layouts[i].levels == 1 &&
+           !texture_layouts[i].mip && !texture_layouts[i].layer;
+}
+
+int dm_mcsm_chapter_range(unsigned block, unsigned offset, unsigned *archive_size,
+                          unsigned *archive_pages, const char **archive) {
+    const typeof(texture_layouts[0]) *match = NULL;
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
+        const typeof(texture_layouts[0]) *r = &texture_layouts[i];
+        if (r->mip != 255 || r->archive_block != block || r->first_offset != offset) continue;
+        if (match) return 0;
+        match = r;
+    }
+    if (!match) return 0;
+    if (archive_size) *archive_size = match->archive_size;
+    if (archive_pages) *archive_pages = match->archive_pages;
+    if (archive) *archive = match->archive;
+    return 1;
+}
+
+unsigned dm_mcsm_texture_range_matches(unsigned block, unsigned offset, unsigned bytes, unsigned *width, unsigned *height) {
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i)
+        if (boot_texture_layout(i) && texture_layouts[i].archive_block == block && texture_layouts[i].first_offset == offset &&
+            texture_layouts[i].bytes == bytes) {
+            if (width) *width = texture_layouts[i].width;
+            if (height) *height = texture_layouts[i].height;
+            return texture_layouts[i].pages;
+        }
+    return 0;
+}
 
 static unsigned find_texture_layout(const uint8_t digest[32]) {
     for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; i++)
-        if (!memcmp(digest, texture_layouts[i].digest, 32)) return i;
+        if (boot_texture_layout(i) && !memcmp(digest, texture_layouts[i].digest, 32)) return i;
     return sizeof texture_layouts / sizeof texture_layouts[0];
 }
 
@@ -156,9 +181,9 @@ static unsigned find_texture_layout(const uint8_t digest[32]) {
 enum { MCSM_MAX_TRANSFERS = 4 };
 typedef struct {
     const void *job, *texture;
-    uint64_t serial, generation;
+    uint64_t serial, generation, submitted_ns;
     uint8_t *destination;
-    const texture_layout *layout;
+    const typeof(texture_layouts[0]) *layout;
     uint32_t compressed_length;
     int verify, started;
     uint8_t before[CC_SHA256_DIGEST_LENGTH];
@@ -180,21 +205,25 @@ int dm_mcsm_transfer_begin(const void *job, const void *texture, uint64_t serial
                            uint8_t *destination, unsigned block, unsigned offset,
                            const uint64_t *physical, uint32_t *compressed_length) {
     if (!job || !texture || !serial || !destination || !physical || !compressed_length) return 0;
-    const texture_layout *layout = NULL;
+    const typeof(texture_layouts[0]) *layout = NULL;
     for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
-        if (texture_layouts[i].archive_block == block && texture_layouts[i].first_offset == offset)
+        if ((boot_texture_layout(i) || texture_layouts[i].mip == 255) &&
+            texture_layouts[i].archive_block == block && texture_layouts[i].first_offset == offset)
             layout = &texture_layouts[i];
     }
     if (!layout || physical[0] != layout->physical_start) return 0;
-    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+    for (unsigned i = 0; i < layout->pages; ++i) {
         if (physical[i + 1] != physical[i] + mcsm_deflate_pages[layout->first_page+i].len) return 0;
     }
     mcsm_transfer request = {
         .job = job, .texture = texture, .serial = serial, .destination = destination, .layout = layout,
-        .compressed_length = (uint32_t)(physical[MCSM_TEXTURE_PAGES] - physical[0]),
+        .compressed_length = (uint32_t)(physical[layout->pages] - physical[0]),
         .verify = getenv("DM_MCSM_TEXTURE_TRACE") != NULL
     };
-    if (request.verify) CC_SHA256(destination, MCSM_TEXTURE_BYTES, request.before);
+    if (request.verify) {
+        CC_SHA256(destination, layout->bytes, request.before);
+        request.submitted_ns = now_ns();
+    }
     pthread_mutex_lock(&transfer_lock);
     mcsm_transfer *slot = find_transfer(NULL);
     for (unsigned i = 0; i < MCSM_MAX_TRANSFERS; ++i) {
@@ -219,12 +248,12 @@ int dm_mcsm_transfer_begin(const void *job, const void *texture, uint64_t serial
 static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const uint8_t *compressed,
                                          size_t *source_offset) {
     if (getenv("DM_MCSM_GPU_INFLATE_TEST_FAIL") || !dm_mcsm_deflate_prepare()) return nil;
-    const texture_layout *layout = request->layout;
-    const unsigned padding = (256u - (layout->first_offset & 255u)) & 255u;
+    const typeof(texture_layouts[0]) *layout = request->layout;
+    const unsigned padding = layout->mip == 255 ? 0 : (256u - (layout->first_offset & 255u)) & 255u;
     struct McsmGpuJob jobs[MCSM_TEXTURE_PAGES];
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     unsigned cursor = 0;
-    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+    for (unsigned i = 0; i < layout->pages; ++i) {
         const mcsm_deflate_known *page = &mcsm_deflate_pages[layout->first_page + i];
         CC_SHA256(compressed + cursor, page->len, digest);
         if (memcmp(digest, page->compressed, sizeof digest)) return nil;
@@ -232,16 +261,16 @@ static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const ui
         cursor += page->len;
     }
     id<MTLBuffer> input = [gpu_device newBufferWithBytes:compressed length:cursor options:MTLResourceStorageModeShared];
-    id<MTLBuffer> output = [gpu_device newBufferWithLength:padding + MCSM_TEXTURE_PAGES*MCSM_PAGE_BYTES
+    id<MTLBuffer> output = [gpu_device newBufferWithLength:padding + layout->pages*MCSM_PAGE_BYTES
                                               options:MTLResourceStorageModeShared];
-    id<MTLBuffer> status = [gpu_device newBufferWithLength:MCSM_TEXTURE_PAGES*sizeof(int32_t)
+    id<MTLBuffer> status = [gpu_device newBufferWithLength:layout->pages*sizeof(int32_t)
                                               options:MTLResourceStorageModeShared];
     if (!input || !output || !status) return nil;
     memset(status.contents, 0xff, status.length);
     id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
     if (!encoder) return nil;
-    const uint32_t count = MCSM_TEXTURE_PAGES;
+    const uint32_t count = layout->pages;
     [encoder setComputePipelineState:gpu_pipeline];
     [encoder setBuffer:input offset:0 atIndex:0];
     [encoder setBuffer:output offset:0 atIndex:1];
@@ -262,7 +291,7 @@ static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const ui
         if (memcmp(digest, mcsm_deflate_pages[layout->first_page+i].decoded, sizeof digest)) return nil;
     }
     *source_offset = padding + layout->first_offset;
-    CC_SHA256(bytes + *source_offset, MCSM_TEXTURE_BYTES, digest);
+    CC_SHA256(bytes + *source_offset, layout->bytes, digest);
     return memcmp(digest, layout->digest, sizeof digest) ? nil : output;
 }
 
@@ -270,10 +299,10 @@ static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const ui
 // into scratch first so a failed block cannot leave a partially filled lock.
 static uint8_t *recover_texture(const mcsm_transfer *request, const uint8_t *compressed) {
     if (!guest_page) return NULL;
-    uint8_t *scratch = malloc(MCSM_TEXTURE_PAGES * MCSM_PAGE_BYTES);
+    uint8_t *scratch = malloc(request->layout->pages * MCSM_PAGE_BYTES);
     if (!scratch) return NULL;
     const uint32_t size = MCSM_PAGE_BYTES;
-    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+    for (unsigned i = 0; i < request->layout->pages; ++i) {
         const mcsm_deflate_known *page = &mcsm_deflate_pages[request->layout->first_page+i];
         if (!guest_page(scratch + i*size, &size, compressed, page->len)) {
             free(scratch);
@@ -297,8 +326,13 @@ int dm_mcsm_transfer_complete(const void *job, const uint8_t *compressed, size_t
     pthread_mutex_unlock(&transfer_lock);
     @autoreleasepool {
         size_t offset = 0;
+        uint64_t decode_start = request.verify ? now_ns() : 0;
         id<MTLBuffer> buffer = decode_texture_batch(&request, compressed, &offset);
         uint8_t *scratch = buffer ? NULL : recover_texture(&request, compressed);
+        if (request.verify)
+            LOG("MCSM transfer timing: %s ser=%llu queued-read=%.3fms decode-validate=%.3fms backend=%s",
+                request.layout->name, (unsigned long long)request.serial,
+                (decode_start-request.submitted_ns)/1e6, (now_ns()-decode_start)/1e6, buffer ? "GPU" : "CPU recovery");
         // An old completion cannot write into a reused lock or supersede a
         // new request, even if all guest addresses have been recycled.
         pthread_mutex_lock(&transfer_lock);
@@ -311,9 +345,16 @@ int dm_mcsm_transfer_complete(const void *job, const uint8_t *compressed, size_t
             slot->payload = (dm_mcsm_payload){(void *)CFBridgingRetain(buffer),
                 (const uint8_t *)buffer.contents + offset, offset};
             atomic_fetch_add(&ready_count, 1);
+            if (request.layout->mip == 255) {
+                for (unsigned i = 0; i < sizeof mcsm_deflate_pages / sizeof mcsm_deflate_pages[0]; ++i) {
+                    if (mcsm_deflate_pages[i].block != request.layout->archive_block ||
+                        memcmp(mcsm_deflate_pages[i].decoded, mcsm_deflate_pages[request.layout->first_page].decoded, 32)) continue;
+                    mcsm_page_publish(buffer, i);
+                }
+            }
         } else if (scratch) {
-            dm_guest_write_prepare(request.destination, MCSM_TEXTURE_BYTES);
-            memcpy(request.destination, scratch + request.layout->first_offset, MCSM_TEXTURE_BYTES);
+            dm_guest_write_prepare(request.destination, request.layout->bytes);
+            memcpy(request.destination, scratch + request.layout->first_offset, request.layout->bytes);
         }
         pthread_mutex_unlock(&transfer_lock);
         if (!buffer) {
@@ -324,9 +365,24 @@ int dm_mcsm_transfer_complete(const void *job, const uint8_t *compressed, size_t
             return ok;
         }
         LOG("MCSM transfer: %s ser=%llu GPU batch verified pages=%u bytes=%u",
-            request.layout->name, (unsigned long long)request.serial, MCSM_TEXTURE_PAGES, MCSM_TEXTURE_BYTES);
+            request.layout->name, (unsigned long long)request.serial, request.layout->pages, request.layout->bytes);
         return 1;
     }
+}
+
+const uint8_t *dm_mcsm_chapter_read_output(const void *job) {
+    pthread_mutex_lock(&transfer_lock);
+    mcsm_transfer *slot = find_transfer(job);
+    mcsm_transfer request = slot && slot->layout->mip == 255 ? *slot : (mcsm_transfer){0};
+    pthread_mutex_unlock(&transfer_lock);
+    if (request.payload.linear && request.verify) {
+        uint8_t after[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(request.destination, request.layout->bytes, after);
+        LOG("MCSM chapter read: %s ser=%llu original aggregate %s",
+            request.layout->name, (unsigned long long)request.serial,
+            memcmp(after, request.before, sizeof after) ? "changed" : "unchanged");
+    }
+    return request.payload.linear;
 }
 
 dm_mcsm_payload dm_mcsm_transfer_take(const void *texture, uint64_t serial, const void *destination) {
@@ -345,7 +401,7 @@ dm_mcsm_payload dm_mcsm_transfer_take(const void *texture, uint64_t serial, cons
     pthread_mutex_unlock(&transfer_lock);
     if (matched.verify) {
         uint8_t after[CC_SHA256_DIGEST_LENGTH];
-        CC_SHA256(destination, MCSM_TEXTURE_BYTES, after);
+        CC_SHA256(destination, matched.layout->bytes, after);
         LOG("MCSM transfer: %s ser=%llu NVN take, guest lock %s", matched.layout->name,
             (unsigned long long)serial, memcmp(after, matched.before, sizeof after) ? "changed" : "unchanged");
     }
@@ -366,16 +422,130 @@ void dm_mcsm_transfer_end(const void *job) {
     if (buffer) CFRelease(buffer);
 }
 
+static _Thread_local struct {
+    const void *texture, *destination;
+    uint64_t serial;
+    unsigned mip;
+    dm_mcsm_payload payload;
+} chapter_offer;
+
+int dm_mcsm_chapter_offer(const void *texture, uint64_t serial, unsigned mip,
+                          uint8_t *destination, const uint8_t *source, size_t bytes) {
+    if (chapter_offer.payload.buffer || !source || !destination ||
+        mip >= MCSM_CHAPTER_MIPS || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL")) return 0;
+    unsigned width = 64u >> mip;
+    if (bytes != width*width/2) return 0;
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(source, (CC_LONG)bytes, hash);
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
+        const typeof(texture_layouts[0]) *r = &texture_layouts[i];
+        if (r->format != 0x42 || r->levels != MCSM_CHAPTER_MIPS || r->mip != mip ||
+            r->layer || r->pages != 1 || r->bytes != bytes || memcmp(hash,r->digest,sizeof hash)) continue;
+        pthread_mutex_lock(&page_lock);
+        for (unsigned k = 0; k < MCSM_PAGE_CACHE; ++k) {
+            if (!page_cache[k].buffer || page_cache[k].chunk != r->first_page) continue;
+            id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)page_cache[k].buffer;
+            const uint8_t *linear = (const uint8_t *)buffer.contents + r->first_offset;
+            if (!memcmp(linear, source, bytes)) {
+                chapter_offer = (typeof(chapter_offer)){texture, destination, serial, mip,
+                    {(void *)CFBridgingRetain(buffer), linear, r->first_offset}};
+            }
+            break;
+        }
+        pthread_mutex_unlock(&page_lock);
+        if (chapter_offer.payload.buffer) return 1;
+    }
+    return 0;
+}
+
+dm_mcsm_payload dm_mcsm_chapter_take(const void *texture, uint64_t serial, unsigned mip,
+                                    const void *destination) {
+    if (!chapter_offer.payload.buffer || chapter_offer.texture != texture ||
+        chapter_offer.serial != serial || chapter_offer.mip != mip ||
+        chapter_offer.destination != destination) return (dm_mcsm_payload){0};
+    dm_mcsm_payload result = chapter_offer.payload;
+    chapter_offer = (typeof(chapter_offer)){0};
+    if (getenv("DM_MCSM_TEXTURE_TRACE"))
+        LOG("MCSM chapter scratch copy bypass: ser=%llu mip=%u", (unsigned long long)serial, mip);
+    return result;
+}
+
+void *dm_mcsm_chapter_mips(const uint8_t *const pixels[MCSM_CHAPTER_MIPS]) {
+    const char *enabled = getenv("DM_MCSM_DIRECT_GPU");
+    if ((enabled && !strcmp(enabled, "0")) || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") ||
+        !gpu_gather || !gpu_queue) return NULL;
+    @autoreleasepool {
+        id<MTLBuffer> sources[MCSM_CHAPTER_MIPS] = {nil};
+        uint32_t offsets[MCSM_CHAPTER_MIPS] = {0};
+        for (unsigned mip = 0; mip < MCSM_CHAPTER_MIPS; ++mip) {
+            unsigned width = 64u >> mip;
+            unsigned bytes = width * width / 2;
+            uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+            CC_SHA256(pixels[mip], bytes, digest);
+            for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
+                const typeof(texture_layouts[0]) *layout = &texture_layouts[i];
+                if (layout->format != 0x42 || layout->levels != MCSM_CHAPTER_MIPS ||
+                    layout->mip != mip || layout->layer || layout->width != width || layout->height != width ||
+                    layout->bytes != bytes || layout->pages != 1 || memcmp(digest, layout->digest, sizeof digest)) continue;
+                pthread_mutex_lock(&page_lock);
+                for (unsigned k = 0; k < MCSM_PAGE_CACHE; ++k) {
+                    if (!page_cache[k].buffer || page_cache[k].chunk != layout->first_page) continue;
+                    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)page_cache[k].buffer;
+                    if (!memcmp((const uint8_t *)buffer.contents + layout->first_offset, pixels[mip], bytes)) {
+                        sources[mip] = buffer;
+                        offsets[mip] = layout->first_offset;
+                    }
+                    break;
+                }
+                pthread_mutex_unlock(&page_lock);
+                if (sources[mip]) break;
+            }
+            if (!sources[mip]) return NULL;
+        }
+        id<MTLBuffer> result = [gpu_device newBufferWithLength:MCSM_CHAPTER_MIPS*MCSM_CHAPTER_MIP_STRIDE
+                                                      options:MTLResourceStorageModePrivate];
+        id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
+        if (!result || !command) return NULL;
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (!encoder) return NULL;
+        [encoder setComputePipelineState:gpu_gather];
+        [encoder setBuffer:result offset:0 atIndex:1];
+        for (unsigned mip = 0; mip < MCSM_CHAPTER_MIPS; ++mip) {
+            uint32_t width = 64u >> mip;
+            uint32_t bytes = width*2;
+            [encoder setBuffer:sources[mip] offset:0 atIndex:0];
+            [encoder setBytes:&bytes length:4 atIndex:3];
+            for (unsigned y = 0; y < width/4; ++y) {
+                uint32_t src = offsets[mip] + y*bytes;
+                uint32_t dst = mip*MCSM_CHAPTER_MIP_STRIDE + y*MCSM_CHAPTER_ROW;
+                [encoder setBytes:&src length:4 atIndex:2];
+                [encoder setBytes:&dst length:4 atIndex:4];
+                [encoder dispatchThreads:MTLSizeMake(bytes,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            }
+        }
+        [encoder endEncoding];
+        uint64_t submitted = getenv("DM_MCSM_TEXTURE_TRACE") ? now_ns() : 0;
+        [command commit];
+        dm_thread_native_wait(1);
+        [command waitUntilCompleted];
+        dm_thread_native_wait(0);
+        if (submitted)
+            LOG("MCSM chapter timing: gather-wait=%.3fms GPU=%.3fms",
+                (now_ns()-submitted)/1e6, (command.GPUEndTime-command.GPUStartTime)*1000);
+        return command.status == MTLCommandBufferStatusCompleted ? (void *)CFBridgingRetain(result) : NULL;
+    }
+}
+
 // Return a GPU-generated staging buffer by gathering the SAME decoded page
 // buffers that supplied the guest. Verified archive chunk IDs and every byte
 // must match the snapshot, so stale buffers or missing pages fail shut.
 void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t len) {
     const char *enabled=getenv("DM_MCSM_DIRECT_GPU");
-    if ((enabled && !strcmp(enabled,"0")) || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") || !guest || !expected || len!=1048576 ||
+    if ((enabled && !strcmp(enabled,"0")) || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") || !guest || !expected || (!len || len>MCSM_TEXTURE_BYTES) ||
         (uintptr_t)guest>UINTPTR_MAX-len || !dm_mcsm_deflate_prepare() || !gpu_gather) return NULL;
     unsigned char hash[32]; CC_SHA256(expected,(CC_LONG)len,hash);
     unsigned layout = find_texture_layout(hash);
-    if (layout == sizeof texture_layouts / sizeof texture_layouts[0]) return NULL;
+    if (layout == sizeof texture_layouts / sizeof texture_layouts[0] || texture_layouts[layout].bytes != len) return NULL;
     unsigned first_page = texture_layouts[layout].first_page;
     @autoreleasepool {
         NSMutableArray<id<MTLBuffer>> *buffers=[NSMutableArray array];
@@ -384,7 +554,7 @@ void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t 
         // The game's first and last archive pages are decoded into temporary
         // pages before the resource copy. Map by verified archive chunk and
         // compare every selected byte to the game's linear texture snapshot.
-        while (pos<len && count<17) {
+        while (pos<len && count<texture_layouts[layout].pages) {
             unsigned chunk=first_page+count; size_t off=count==0 ? texture_layouts[layout].first_offset : 0;
             size_t n=MIN(len-pos,(size_t)MCSM_PAGE_BYTES-off); int best=-1;
             for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
@@ -530,12 +700,15 @@ int dm_mcsm_deflate_page(uint8_t *dst, const uint32_t *out_size, const uint8_t *
         if (n<=4 || n%256==0) LOG("MCSM GPU inflate: complete page outside texture allowlist %u",n);
         return 1;
     }
-    mcsm_page_publish(gpu,(unsigned)(known-mcsm_deflate_pages));
+    for (const mcsm_deflate_known *page = known; page < mcsm_deflate_pages + sizeof mcsm_deflate_pages / sizeof *page; ++page)
+        if (page->len == src_len && !memcmp(page->compressed, known->compressed, sizeof page->compressed) &&
+            !memcmp(page->decoded, known->decoded, sizeof page->decoded))
+            mcsm_page_publish(gpu, (unsigned)(page - mcsm_deflate_pages));
     { extern void dm_resource_track_range(const void *,size_t); dm_resource_track_range(dst,*out_size); }
     if (getenv("DM_MCSM_GPU_INFLATE_TRACE")) {
         extern uint64_t g_t0_ns; extern uint64_t now_ns(void); extern uint32_t thr_cur_handle(void);
         LOG("MCSM GPU inflate trace: [%.4fs] T=%x chunk=%u out=%p bytes=%u in=%p in_bytes=%u",
-            (now_ns()-g_t0_ns)/1e9,thr_cur_handle(),(unsigned)(known-mcsm_deflate_pages)+(known-mcsm_deflate_pages<17 ? 44 : 157),dst,*out_size,src,src_len);
+            (now_ns()-g_t0_ns)/1e9,thr_cur_handle(),known->block,dst,*out_size,src,src_len);
     }
     unsigned n=atomic_fetch_add(&gpu_hits,1)+1;
     if (n<=20 || n%256==0) LOG("MCSM GPU inflate: verified GPU page %u, %u → %u bytes",n,src_len,*out_size);

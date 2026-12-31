@@ -607,10 +607,10 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **1.0.0 `main`** `c0301155…`
   - host [loader.c:1317](../../dm/host/loader.c#L1317): build check
-  - host [probe.c:489](../../dm/host/probe.c#L489): build check
-  - host [probe.c:496](../../dm/host/probe.c#L496): build check
-  - host [probe.c:580](../../dm/host/probe.c#L580): build check
-  - host [probe.c:642](../../dm/host/probe.c#L642): build check
+  - host [probe.c:494](../../dm/host/probe.c#L494): build check
+  - host [probe.c:501](../../dm/host/probe.c#L501): build check
+  - host [probe.c:588](../../dm/host/probe.c#L588): build check
+  - host [probe.c:650](../../dm/host/probe.c#L650): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

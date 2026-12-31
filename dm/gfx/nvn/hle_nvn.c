@@ -6782,7 +6782,7 @@ static void region_image(const tex_t *t, unsigned layer0, const NVNcopyRegion *r
 static void release_mcsm_payload(dm_mcsm_payload *payload) {
     if (payload->buffer) CFRelease(payload->buffer);
 }
-static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
+static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, const void *caller) {
     if (!t->mem) { LOG("[RED] WriteTexels: texture has no storage"); return; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { ONCE_LOG("[RED] WriteTexels: unknown format %#x", t->d.format); return; }
@@ -6832,11 +6832,42 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     // A texture job can deliver a verified Metal buffer in place of the
     // lock's pixels. Keep the pool current for aliases and later re-uploads.
     dm_mcsm_payload payload __attribute__((cleanup(release_mcsm_payload))) = {0};
+    if (t->d.format == NVN_FORMAT_RGBA_DXT1 && t->d.levels == MCSM_CHAPTER_MIPS) {
+        payload = dm_mcsm_chapter_take(t, t->serial, level, src);
+        if (payload.buffer) src = payload.linear;
+    }
     if (whole_l0 && nz == 1 && t->d.format == NVN_FORMAT_RGBA_DXT5 &&
-        lw == 1024 && lh == 1024 && (!row || row == 4096)) {
+        (!row || row == ((size_t)lw + 3) / 4 * 16)) {
         payload = dm_mcsm_transfer_take(t, t->serial, src);
         if (payload.buffer) src = payload.linear;
     }
+    // Log hashes of live full compressed subresources for manifest matching.
+    // Respect the caller's row stride and never retain or dump texture bytes.
+    if (!strcmp(DM_GAME_ID, "010059C002AC2000") && getenv("DM_MCSM_TEXTURE_TRACE") && src && !payload.buffer &&
+        bw == 4 && bh == 4 && (bpb == 8 || bpb == 16) && nz == 1 &&
+        !r->xoffset && !r->yoffset && (unsigned)r->width == lw && (unsigned)r->height == lh &&
+        lw <= 1024 && lh <= 1024) {
+        static _Atomic unsigned observations;
+        if (atomic_fetch_add(&observations, 1) < 4096) {
+            size_t tight = ((lw + 3u) / 4u) * bpb;
+            size_t pitch = row ? row : tight;
+            if (pitch < tight || pitch > 16384) goto skip_subresource_trace;
+            unsigned rows = (lh + 3u) / 4u;
+            CC_SHA256_CTX ctx;
+            uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+            char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+            CC_SHA256_Init(&ctx);
+            for (unsigned y = 0; y < rows; y++) CC_SHA256_Update(&ctx, src + y * pitch, (CC_LONG)tight);
+            CC_SHA256_Final(hash, &ctx);
+            for (unsigned i = 0; i < sizeof hash; i++) snprintf(hex + 2*i, 3, "%02x", hash[i]);
+            module_t *module = caller ? module_of(caller) : NULL;
+            uint64_t site = module ? (uintptr_t)caller - (uintptr_t)module->base : 0;
+            LOG("MCSM subresource: serial=%llu fmt=%#x levels=%u mip=%u layer=%u %ux%u bytes=%zu sha256=%s src=%p call=%s+%#llx",
+                (unsigned long long)t->serial, t->d.format, levels, level, layer0 + r->zoffset,
+                lw, lh, tight * rows, hex, src, module ? module->name : "host", (unsigned long long)site);
+        }
+    }
+skip_subresource_trace:
     if (!whole_l0 && mtl_tex_movie_active(t)) {   // preserve untouched decoded movie pixels before guest storage takes over
         size_t l0_row = (size_t)t->d.width * (size_t)bpb;
         uint8_t *tmp = malloc(l0_row * (size_t)t->d.height);
@@ -6896,10 +6927,10 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     mtl_tex_storage_cpu_written(t);
     mtl_tex_cpu_written(t);
 }
-NVN(nvnTextureWriteTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src) { write_texels(CTX(t), (const view_t *)v, r, src, 0, 0); }
+NVN(nvnTextureWriteTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src) { write_texels(CTX(t), (const view_t *)v, r, src, 0, 0, dm_bigstack_caller(__builtin_return_address(0))); }
 // with the source's row and image strides in bytes (0 = tightly packed, as WriteTexels)
 NVN(nvnTextureWriteTexelsStrided, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r, const void *src, ptrdiff_t row, ptrdiff_t img) {
-    write_texels(CTX(t), (const view_t *)v, r, src, (size_t)row, (size_t)img);
+    write_texels(CTX(t), (const view_t *)v, r, src, (size_t)row, (size_t)img, dm_bigstack_caller(__builtin_return_address(0)));
 }
 // The storage of one level of one layer, as offsets into the texture's; −1 out of range
 int nvn_tex_level_range(const tex_t *t, unsigned level, unsigned layer, uint64_t *lo, uint64_t *hi) {
@@ -6919,7 +6950,7 @@ int nvn_host_write_texture(const void *nvntex, const void *src, int w, int h, si
     if (th) *th = (int)t->d.height;
     if (src) {
         if (mtl_tex_movie_write(t, src, w, h, row)) return (int)t->d.format;
-        NVNcopyRegion r = {0, 0, 0, w, h, 1}; write_texels(t, NULL, &r, src, row, 0);
+        NVNcopyRegion r = {0, 0, 0, w, h, 1}; write_texels(t, NULL, &r, src, row, 0, NULL);
     }
     return (int)t->d.format;
 }
