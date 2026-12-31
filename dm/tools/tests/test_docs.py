@@ -69,6 +69,19 @@ class Links(unittest.TestCase):
                 if anchor and dest.suffix == '.md' and unquote(anchor).lower() not in anchors(dest): bad.append(f'{where} (no such heading)')
         self.assertEqual(bad, [], '\n'.join(bad))
 
+    def test_motion_blur_setting_links_to_its_game_note(self):
+        settings = REPO / 'docs/settings.md'
+        lines = settings.read_text().splitlines()
+        self.assertIn('### Motion Blur', lines, 'docs/settings.md: missing Motion Blur section')
+        start = lines.index('### Motion Blur') + 1
+        end = next((n for n, line in enumerate(lines[start:], start + 1)
+                    if re.match(r'^#{1,3} ', line)), len(lines) + 1)
+        targets = {target for line, target in links(settings) if start < line < end}
+        self.assertIn(
+            '../dm/games/010059C002AC2000/README.md#independent-velocity-and-motion-blur',
+            targets, 'docs/settings.md: link Motion Blur to the game note from its own section',
+        )
+
 
 class GameNotes(unittest.TestCase):
     def test_every_profile_has_a_note_and_a_row(self):
@@ -82,6 +95,24 @@ class GameNotes(unittest.TestCase):
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             self.assertIn(g, profiles, f'the games table lists {g}, which has no profile')
+
+    def test_readme_switch_2_list_is_text_with_game_note_links(self):
+        readme = (REPO / 'README.md').read_text()
+        _, heading, tail = readme.partition('\n## Games\n')
+        self.assertTrue(heading, 'README.md: keep the Switch 2 list in the Games section')
+        games = tail.split('\n## ', 1)[0]
+        self.assertNotRegex(games, r'(?i)!\[|<\s*(?:img|picture|svg|video)\b',
+                            'README.md: keep the Games section text-only')
+        rows = [line for line in games.splitlines() if line.startswith('- ')]
+        self.assertTrue(rows, 'README.md: the Games section needs a Switch 2 list')
+        seen = set()
+        for row in rows:
+            note = re.match(r'^- \[.+?\]\(dm/games/(04[0-9A-F]{14})/README\.md\)(?:$|\s)', row)
+            self.assertIsNotNone(note, f'README.md: lead each Switch 2 entry with its game note link: {row}')
+            title = note.group(1)
+            self.assertTrue((REPO / 'dm/games' / title / 'game.tsv').is_file(), f'README.md: {title} has no profile')
+            self.assertNotIn(title, seen, f'README.md: list Switch 2 profile {title} only once')
+            seen.add(title)
 
     def test_survey_knows_the_unity_versions_read(self):   # the survey tells a Unity game's reader whether its version was read before (profile_guess.py UNITY_READ)
         def versions(text): return {('6000' if a == '6' else a) + '.' + b for a, b in re.findall(r'\bUnity (\d+)\.(\d+)', text)}   # Unity 6.3 is 6000.3
