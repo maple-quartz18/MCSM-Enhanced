@@ -4,6 +4,8 @@ Version 1.0.0 uses Telltale Tool, FMOD, SDK 0.12.17 and NVN. See [the profile](g
 
 The scene-motion provider applies only to main build `c030115577de4703e8bdcf85eccf440f`. Unregistered builds, missing build IDs and the Season Two profile retain the general rendering path.
 
+The [resource manager research](RESOURCE_MANAGER.md) records archive indexing, job results, cache ownership and the limits of the current diagnostics. The [GPU DEFLATE path](../../gfx/tex/DEFLATE_GPU.md) currently covers one verified texture; GPU page buffers are shared with the texture upload while the guest retains its required CPU-visible data. The tinfl takeover is build-gated and validated against the guest at startup. Full gameplay, general archive coverage and performance remain open.
+
 ## Mac camera reprojection
 
 The full-size depth resolve (`3482cd1039164e18_b`) reads the scene depth before the HUD clears it. Its 768-byte fragment uniform block supplies current and previous view-projection rows 0–3 and 26–29, inverse view rows 18–20, projection scales 10–11, lens parameters at row 5 and depth conversion coefficients at row 34. Consecutive camera captures confirmed the previous matrix. Match the current frame, shader and 1280×720 R32Float output instead of a fixed texture number.
