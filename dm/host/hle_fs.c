@@ -94,6 +94,36 @@ static int g_nmnt;
 static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef DM_MAC_METAL_IO
+// RomFS mounts outlive unmount while image handles exist. On shutdown, exclude
+// readers, detach the caches, then wait for their asynchronous I/O to finish.
+static pthread_rwlock_t g_io_lock = PTHREAD_RWLOCK_INITIALIZER;
+static _Atomic int g_io_running;
+static int g_io_shutdown;
+static pthread_once_t g_io_exit_once = PTHREAD_ONCE_INIT;
+
+void dm_fs_metal_io_shutdown(void) {
+    void *caches[MAX_MOUNT];
+    size_t count = 0;
+    pthread_mutex_lock(&g_lock);
+    pthread_rwlock_wrlock(&g_io_lock);
+    g_io_shutdown = 1;
+    atomic_store(&g_io_running, 0);
+    for (int i = 0; i < g_nmnt; i++) {
+        if (g_mnt[i].io_cache) {
+            caches[count++] = g_mnt[i].io_cache;
+            g_mnt[i].io_cache = NULL;
+        }
+    }
+    pthread_rwlock_unlock(&g_io_lock);
+    pthread_mutex_unlock(&g_lock);
+    for (size_t i = 0; i < count; i++) dm_io_close(caches[i]);
+}
+
+static void fs_io_register_exit(void) {
+    if (atexit(dm_fs_metal_io_shutdown)) LOG("[RED] Metal IO: cannot register exit cleanup");
+}
+#endif
 static pthread_mutex_t g_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
@@ -323,8 +353,17 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
 #ifdef DM_MAC_METAL_IO
         const char *rom_path = getenv("DM_ROMFS");
-        if (m->img && ro && rom_path && !strcmp(dir,rom_path))
-            m->io_cache = dm_io_open(dir, m->img->fd);
+        if (m->img && ro && rom_path && !strcmp(dir, rom_path)) {
+            pthread_rwlock_wrlock(&g_io_lock);
+            if (!g_io_shutdown) {
+                m->io_cache = dm_io_open(dir, m->img->fd);
+                if (m->io_cache) {
+                    pthread_once(&g_io_exit_once, fs_io_register_exit);
+                    atomic_store(&g_io_running, 1);
+                }
+            }
+            pthread_rwlock_unlock(&g_io_lock);
+        }
 #endif
     }
     pthread_mutex_unlock(&g_lock);
@@ -2143,10 +2182,15 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         vf_pair_unref(vfp);
     } else {
 #ifdef DM_MAC_METAL_IO
-        if (IMG_H(h) && sz && dm_io_read(g_mnt[IMG_M(h)].io_cache, base,
-                g_mnt[IMG_M(h)].img->e[IMG_K(h)].b, off, buf, sz)) {
-            rr = RES_OK; got = sz;
-        } else
+        int io_hit = 0;
+        if (IMG_H(h) && sz && atomic_load(&g_io_running)) {
+            pthread_rwlock_rdlock(&g_io_lock);
+            io_hit = dm_io_read(g_mnt[IMG_M(h)].io_cache, base,
+                                g_mnt[IMG_M(h)].img->e[IMG_K(h)].b, off, buf, sz);
+            pthread_rwlock_unlock(&g_io_lock);
+        }
+        if (io_hit) { rr = RES_OK; got = sz; }
+        else
 #endif
         rr = read_at(fd, base + off, buf, sz, &got, &reprep);
     }
