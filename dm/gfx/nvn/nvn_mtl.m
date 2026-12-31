@@ -8953,6 +8953,72 @@ static void linear_copy_row(uint8_t *dst, const uint8_t *src, size_t size, size_
     if (n) memcpy(dst, src + off, n);
     if (n < bytes) memset(dst + n, 0, bytes - n);
 }
+// First-use BC3 snapshots: bounded and enabled by default for MCSM.
+// The linear bytes and their expected NVN representation are owned snapshots;
+// the latter must still match the pool when the submit thread takes the upload.
+// Other writers and storage aliases therefore invalidate the shortcut by value.
+enum { BC3_FIRST_SLOTS = 16, BC3_FIRST_BYTES = 1048576 };
+typedef struct { uint64_t serial; const void *mem; nvn_texdesc desc; uint8_t *linear, *swizzled; void *gpu; } bc3_first;
+extern void *dm_mcsm_direct_texture(const uint8_t *,const uint8_t *,size_t);
+static bc3_first g_bc3_first[BC3_FIRST_SLOTS];
+static pthread_mutex_t g_bc3_first_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned g_bc3_first_next;
+static int bc3_first_enabled(void) { const char *e = getenv("DM_NVN_BC3_FIRST_UPLOAD"); return e ? !strcmp(e, "1") : !strcmp(DM_GAME_ID, "010059C002AC2000"); }
+void mtl_tex_capture_bc3_write(const tex_t *t, const uint8_t *src, size_t row) {
+    if (!bc3_first_enabled() || !src || !t->mem || !t->serial || t->d.target != NVN_TEXTURE_TARGET_2D ||
+        t->d.format != NVN_FORMAT_RGBA_DXT5 || t->d.width != 1024 || t->d.height != 1024 ||
+        t->d.depth != 1 || t->d.levels != 1 || t->d.flags || t->d.samples > 1 ||
+        t->L.size != BC3_FIRST_BYTES || row != 4096 || (t->pool && nvn_sparse_pool(t->pool))) return;
+    uint8_t *linear = malloc(BC3_FIRST_BYTES), *swizzled = malloc(BC3_FIRST_BYTES);
+    if (!linear || !swizzled) { free(linear); free(swizzled); return; }
+    memcpy(linear, src, BC3_FIRST_BYTES);
+    if (nvn_swizzle(&t->d, 0, 0, linear, 4096, swizzled) || memcmp(swizzled, t->mem, BC3_FIRST_BYTES)) {
+        free(linear); free(swizzled); return;
+    }
+    { extern void dm_resource_track_range(const void *,size_t); dm_resource_track_range(src,BC3_FIRST_BYTES); }
+    void *gpu=dm_mcsm_direct_texture(src,linear,BC3_FIRST_BYTES);
+    pthread_mutex_lock(&g_bc3_first_mu);
+    unsigned slot = g_bc3_first_next++ % BC3_FIRST_SLOTS;
+    for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++) if (g_bc3_first[i].serial == t->serial) { slot = i; break; }
+    free(g_bc3_first[slot].linear); free(g_bc3_first[slot].swizzled);
+    if (g_bc3_first[slot].gpu) CFRelease(g_bc3_first[slot].gpu);
+    g_bc3_first[slot] = (bc3_first){t->serial, t->mem, t->d, linear, swizzled, gpu};
+    if (getenv("DM_MCSM_GPU_INFLATE_TRACE")) MLOG("MCSM GPU inflate texture source ser=%llu linear=%p pool=%p bytes=%u", (unsigned long long)t->serial, src, t->mem, BC3_FIRST_BYTES);
+    pthread_mutex_unlock(&g_bc3_first_mu);
+}
+static uint8_t *bc3_first_take(const tex_t *t, void **gpu) {
+    uint8_t *linear = NULL; if (gpu) *gpu=NULL;
+    pthread_mutex_lock(&g_bc3_first_mu);
+    for (unsigned i = 0; i < BC3_FIRST_SLOTS; i++) {
+        bc3_first *c = &g_bc3_first[i];
+        if (c->serial != t->serial) continue;
+        if (c->mem == t->mem && !memcmp(&c->desc, &t->d, sizeof t->d) && !memcmp(c->swizzled, t->mem, BC3_FIRST_BYTES)) {
+            linear = c->linear; c->linear = NULL;
+            if (gpu) { *gpu=c->gpu; c->gpu=NULL; }
+        }
+        free(c->linear); free(c->swizzled); if (c->gpu) CFRelease(c->gpu); *c = (bc3_first){0};
+        break;
+    }
+    pthread_mutex_unlock(&g_bc3_first_mu);
+    return linear;
+}
+#ifdef DM_TEST_NVN_SDK
+int dm_test_bc3_first_snapshot(void) {
+    uint8_t *linear = malloc(BC3_FIRST_BYTES), *pool = malloc(BC3_FIRST_BYTES); if (!linear || !pool) { free(linear); free(pool); return 0; }
+    for (size_t i = 0; i < BC3_FIRST_BYTES; i++) linear[i] = (uint8_t)(i * 37u + (i >> 8));
+    tex_t t = {0}; t.serial = UINT64_MAX; t.mem = pool;
+    t.d = (nvn_texdesc){NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT5, 0, 0, 1024, 1024, 1, 1, 0}; t.L.size = BC3_FIRST_BYTES;
+    setenv("DM_NVN_BC3_FIRST_UPLOAD", "1", 1);
+    int ok = !nvn_swizzle(&t.d, 0, 0, linear, 4096, pool);
+    mtl_tex_capture_bc3_write(&t, linear, 4096);
+    uint8_t *found = bc3_first_take(&t, NULL); ok &= found && !memcmp(found, linear, BC3_FIRST_BYTES); free(found);
+    mtl_tex_capture_bc3_write(&t, linear, 4096);
+    pool[4096] ^= 1; found = bc3_first_take(&t, NULL); ok &= !found; free(found); pool[4096] ^= 1;
+    mtl_tex_capture_bc3_write(&t, linear, 4096);
+    nvn_texdesc saved = t.d; t.d.gob_order ^= 1; found = bc3_first_take(&t, NULL); ok &= !found; free(found); t.d = saved;
+    unsetenv("DM_NVN_BC3_FIRST_UPLOAD"); free(pool); free(linear); return ok;
+}
+#endif
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, MTLTextureUsage keep, id<MTLTexture> prev, const void *span, uint64_t since, unsigned *taken) {
     MTLTextureDescriptor *d = tex_desc(t, 1);
     if (!d) return nil;
@@ -8994,6 +9060,31 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         total += (size_t)((w + bw - 1) / bw) * mbpb * ((h + bh - 1) / bh) * z * n;
     }
     g_bp_up_bytes += total;
+    if (bc3_first_enabled() && stamp && !prev && !need && !sparse && !linear && !rb_shift && !rgb3 &&
+        t->d.target == NVN_TEXTURE_TARGET_2D && t->d.format == NVN_FORMAT_RGBA_DXT5 &&
+        t->d.width == 1024 && t->d.height == 1024 && t->d.depth == 1 && t->d.levels == 1 &&
+        t->L.size == BC3_FIRST_BYTES && total == BC3_FIRST_BYTES) {
+        if (tex_cpu_wait(t)) { *stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); }
+        void *gpu_ptr=NULL;
+        uint8_t *linear_bytes = bc3_first_take(t, &gpu_ptr);
+        if (linear_bytes) {
+            up_begin(); size_t stg_off=0; id<MTLBuffer> stg;
+            if (gpu_ptr) {
+                stg=CFBridgingRelease(gpu_ptr); res_add(stg); [g_up_keep addObject:stg];
+                MLOG("MCSM direct GPU: verified GPU staging -> Metal texture ser=%llu",(unsigned long long)t->serial);
+            } else {
+                stg=up_shared_alloc(total, &stg_off);
+                memcpy((uint8_t *)stg.contents + stg_off, linear_bytes, total);
+            }
+            free(linear_bytes);
+            up_blit_add(stg, stg_off, 4096, total, MTLSizeMake(1024, 1024, 1), mt, 0, 0);
+            [g_up_texs addObject:mt];
+            static _Atomic unsigned hits; unsigned n = atomic_fetch_add(&hits, 1) + 1;
+            if (n <= 20) MLOG("BC3 first upload from WriteTexels snapshot ser=%llu (%u)", (unsigned long long)t->serial, n);
+            if (!g_cb) up_flush();
+            free(need); return mt;
+        }
+    }
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)

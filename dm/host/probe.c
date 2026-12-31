@@ -20,7 +20,7 @@ void crash_set_trap_hook(int (*fn)(ucontext_t *uc));
 #if !TARGET_OS_IPHONE
 // Syntax module:offset[@x0 offset]. Put a brk at the guest address; on hit print x0..x3 (and the readable strings they point to) and a backtrace, then execute the original instruction from a trampoline slot and jump back.
 // The trampoline borrows x16: place probes only at function entries or at points where x16 is dead; the original instruction must not be PC-relative (adr/adrp/b/bl/ldr literal/cbz...).
-#define MAX_PROBE 16
+#define MAX_PROBE 32
 typedef void (*probe_fn)(ucontext_t *uc);
 static struct { uint64_t at; uint32_t *slot; unsigned hits, seen; char name[40]; long dump, dpost; probe_fn fn; int freg; long foff; uint64_t fval; int hreg; } g_probe[MAX_PROBE];   // dpost: @*xN+off+dpost
 
@@ -107,8 +107,70 @@ static void probe_dump_once(void) {
     fwrite(m->base + strtoull(o, 0, 16), 1, strtoull(n, 0, 16), fp); fclose(fp);
     LOG("probe dump %s+%s length %s → %s", mod, o, n, f ? f : def);
 }
+extern void dm_mcsm_deflate_entry(void);
+extern void dm_mcsm_tinfl_entry(void);
+static uint64_t g_mcsm_deflate_at, g_mcsm_tinfl_at;
+// Signal-handler-safe, bounded set of observed decompression job addresses.
+// Addresses may be reused: records remain candidates, not lifetime proof.
+static uint64_t g_resource_submit_at, g_resource_perform_at, g_resource_signal_at, g_resource_release_at;
+static _Atomic uint64_t g_resource_jobs[2048];
+static _Atomic unsigned g_resource_job_next;
+// Diagnostic ranges are observations only; pointer reuse can create false
+// matches. The bounded array and atomic publication are signal-handler safe.
+static struct { _Atomic uint64_t lo,hi; } g_resource_ranges[256];
+static _Atomic unsigned g_resource_range_next;
+static _Atomic int g_resource_range_enabled;
+static uint64_t g_resource_stream_dtor1, g_resource_stream_dtor2, g_resource_cachefree_at, g_resource_cachealloc_return_at, g_resource_heapfree_at, g_resource_heapcommit_at, g_resource_heapafter_at;
+void dm_resource_track_range(const void *ptr,size_t size) {
+    uint64_t lo=(uint64_t)(uintptr_t)ptr;
+    if (!atomic_load(&g_resource_range_enabled) || !lo || !size || lo>UINT64_MAX-size) return;
+    unsigned i=atomic_fetch_add(&g_resource_range_next,1)%256;
+    atomic_store(&g_resource_ranges[i].lo,0); atomic_store(&g_resource_ranges[i].hi,lo+size); atomic_store(&g_resource_ranges[i].lo,lo);
+}
+static int resource_range_contains(uint64_t ptr) {
+    for (unsigned k=0;k<256;k++) {
+        uint64_t lo=atomic_load(&g_resource_ranges[k].lo),hi=atomic_load(&g_resource_ranges[k].hi);
+        if (lo && hi>lo && ptr>=lo && ptr<hi) return 1;
+    }
+    return 0;
+}
+static int resource_stream_match(uint64_t obj,uint64_t *page_out,uint64_t *range_out,uint64_t *size_out) {
+    uint8_t fields[32]; vm_size_t got=0;
+    if (vm_read_overwrite(mach_task_self(),obj+0x30,sizeof fields,(vm_address_t)fields,&got) || got!=sizeof fields) return 0;
+    uint32_t count; uint64_t table,bytes; memcpy(&count,fields,4); memcpy(&table,fields+8,8); memcpy(&bytes,fields+24,8);
+    if (!count || count>4096 || !table || bytes<4096 || bytes>(16u<<20)) return 0;
+    for (uint32_t i=0;i<count;i++) {
+        uint64_t page=0; got=0;
+        if (vm_read_overwrite(mach_task_self(),table+(uint64_t)i*8,8,(vm_address_t)&page,&got) || got!=8 || !page || page>UINT64_MAX-bytes) continue;
+        for(unsigned k=0;k<256;k++) {
+            uint64_t lo=atomic_load(&g_resource_ranges[k].lo),hi=atomic_load(&g_resource_ranges[k].hi);
+            if (lo && hi>lo && page<hi && lo<page+bytes) { *page_out=page; *range_out=lo; *size_out=bytes; return 1; }
+        }
+    }
+    return 0;
+}
 static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the SIGTRAP branch of crash.c
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
+    if (pc == g_mcsm_tinfl_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_tinfl_entry; return 1; }
+    if (pc == g_mcsm_deflate_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_deflate_entry; return 1; }
+    if (pc && (pc==g_resource_submit_at || pc==g_resource_perform_at)) {
+        uint64_t job=uc->uc_mcontext->__ss.__x[pc==g_resource_submit_at ? 21 : 0];
+        if (job) atomic_store_explicit(&g_resource_jobs[atomic_fetch_add_explicit(&g_resource_job_next,1,memory_order_relaxed)%2048],job,memory_order_relaxed);
+    }
+    if (pc && (((pc==g_resource_cachefree_at || pc==g_resource_heapfree_at) && !resource_range_contains(uc->uc_mcontext->__ss.__x[1])) ||
+               (pc==g_resource_cachealloc_return_at && !resource_range_contains(uc->uc_mcontext->__ss.__x[0])) ||
+               ((pc==g_resource_heapcommit_at || pc==g_resource_heapafter_at) && !resource_range_contains(uc->uc_mcontext->__ss.__x[19]))))
+        for(int i=0;i<g_nprobe;i++) if(g_probe[i].at==pc) {uc->uc_mcontext->__ss.__pc=(uint64_t)g_probe[i].slot;return 1;}
+    if (pc && (pc==g_resource_stream_dtor1 || pc==g_resource_stream_dtor2)) {
+        uint64_t page=0,range=0,bytes=0;
+        if (!resource_stream_match(uc->uc_mcontext->__ss.__x[0],&page,&range,&bytes))
+            for(int i=0;i<g_nprobe;i++) if(g_probe[i].at==pc) {uc->uc_mcontext->__ss.__pc=(uint64_t)g_probe[i].slot;return 1;}
+    }
+    if (pc && (pc==g_resource_signal_at || pc==g_resource_release_at)) {
+        uint64_t job=uc->uc_mcontext->__ss.__x[pc==g_resource_signal_at ? 1 : 0]; int observed=0;
+        for (int k=0;k<2048 && !observed;k++) observed=job && atomic_load_explicit(&g_resource_jobs[k],memory_order_relaxed)==job;
+        if (!observed) for(int i=0;i<g_nprobe;i++) if(g_probe[i].at==pc) {uc->uc_mcontext->__ss.__pc=(uint64_t)g_probe[i].slot;return 1;}
+    }
     for (int i = 0; i < g_nprobe; i++) if (g_probe[i].at == pc) {
         if (g_probe[i].fn) { g_probe[i].hits++; g_probe[i].fn(uc); uc->uc_mcontext->__ss.__pc = (uint64_t)g_probe[i].slot; return 1; }
         uint64_t frame = dm_guest_frame();
@@ -130,7 +192,7 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); ++g_probe[i].hits; fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x", g_probe[i].name, g_probe_every ? g_probe[i].seen : g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9, (unsigned long long)frame, thr_cur_handle()); }
         for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext->__ss.__x[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
         for (int r = 19; r < 24; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);
-        if (getenv("DM_PROBE_ALL")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
+        if (getenv("DM_PROBE_ALL") || getenv("DM_MCSM_RESOURCE_TRACE")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
         fprintf(stderr, " lr=%#llx", uc->uc_mcontext->__ss.__lr);
         { uint64_t x8 = uc->uc_mcontext->__ss.__x[8]; Dl_info di; fprintf(stderr, " x8=%#llx", x8);   // x8: indirect call targets are often here (probe placed before blr x8)
           if (dladdr((void *)x8, &di) && di.dli_sname) fprintf(stderr, " (%s+%#lx)", di.dli_sname, (unsigned long)(x8 - (uint64_t)di.dli_saddr)); }
@@ -143,6 +205,11 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
                 fprintf(stderr, " [%sx%d+%#lx]", (g_probe[i].dump & 0x1000000) ? "*" : "", dr, g_probe[i].dump & 0xffffff);
                 if (g_probe[i].dpost) fprintf(stderr, "+%#lx", g_probe[i].dpost);
                 fputc('=', stderr); for (int k = 0; k < 16; k++) fprintf(stderr, "%02x", b[k]); }
+        }
+        if (pc==g_resource_stream_dtor1 || pc==g_resource_stream_dtor2) {
+            uint64_t page=0,range=0,bytes=0;
+            if (resource_stream_match(uc->uc_mcontext->__ss.__x[0],&page,&range,&bytes))
+                fprintf(stderr," [tracked_page=%#llx tracked_range=%#llx page_size=%llu]",(unsigned long long)page,(unsigned long long)range,(unsigned long long)bytes);
         }
         fputc('\n', stderr);
         if (g_probe[i].hreg >= 0) probe_heapwalk(uc->uc_mcontext->__ss.__x[g_probe[i].hreg]);
@@ -369,6 +436,9 @@ static void watch_install(void) {
 }
 
 #endif
+#if TARGET_OS_IPHONE
+void dm_resource_track_range(const void *ptr,size_t size) { (void)ptr; (void)size; }
+#endif
 
 // DM_CTL atrace <hex address> <bytes> (hle_hid.c): the range made inaccessible; the first access to each page after that logs who made it (pc / lr as module offsets, read or write)
 // and opens the page again. Tells which code reads memory the GPU writes (PRAGMATA: the culling chain's results, read back by the game). Up to 64 ranges, 64 lines in all.
@@ -395,9 +465,43 @@ void probe_atrace(uint64_t lo, uint64_t n) {
     int r = mprotect((void *)(uintptr_t)lo, n, PROT_NONE);
     LOG("DM_CTL: atrace range %d %#llx + %#llx armed%s", i, (unsigned long long)lo, (unsigned long long)n, r ? " (mprotect failed)" : "");
 }
+// Enable the verified MCSM path when the user has not explicitly disabled Metal I/O.
+int dm_mcsm_direct_auto_enable(void) {
+    const char *e=getenv("DM_MCSM_DIRECT_GPU");
+    return (!e || strcmp(e,"0")) && !strcmp(DM_GAME_ID,"010059C002AC2000") &&
+           !strcmp(dm_main_build(),"c030115577de4703e8bdcf85eccf440f");
+}
 void probe_install(void) {
 #if !TARGET_OS_IPHONE
     crash_set_trap_hook(probe_hit);
+    const char *gpu_inflate = getenv("DM_MCSM_GPU_INFLATE");
+    const char *tinfl_takeover=getenv("DM_MCSM_TINFL_TAKEOVER");
+    if (!strcmp(DM_GAME_ID,"010059C002AC2000") && !strcmp(dm_main_build(),"c030115577de4703e8bdcf85eccf440f")) {
+        extern int dm_mcsm_deflate_prepare(void); extern void dm_mcsm_deflate_set_original(void *);
+        extern void dm_mcsm_tinfl_set_original(void *);
+        for (int k=0;k<g_nmod;k++) if (!strcmp(g_mod[k].name,"main")) {
+            if (!gpu_inflate || !strcmp(gpu_inflate,"1")) {
+                uint32_t *at=(uint32_t *)(g_mod[k].base+0x8de1c0);
+                static const uint32_t expected[] = {0xa9be4ffc,0xa9017bfd,0x910043fd,0xd1400bff,0xd12c43ff,0xaa0103f3,0xb940026a,0xaa0203e8};
+                if (!memcmp(at,expected,sizeof expected) && dm_mcsm_deflate_prepare()) {
+                    probe_add(&g_mod[k],0x8de1c0,-1,NULL);
+                    dm_mcsm_deflate_set_original(g_probe[g_nprobe-1].slot);
+                    g_mcsm_deflate_at=(uint64_t)at;
+                    LOG("MCSM GPU inflate: guarded page wrapper takeover enabled");
+                } else LOG("MCSM GPU inflate: code or GPU unavailable, guest wrapper retained");
+            }
+            if (!tinfl_takeover || !strcmp(tinfl_takeover,"1")) {
+                uint32_t *tinfl=(uint32_t *)(g_mod[k].base+0x8dc474);
+                static const uint32_t expected[] = {0xa9ba6ffc,0xa90167fa,0xa9025ff8,0xa90357f6,0xa9044ff4,0xa9057bfd,0x910143fd,0xd10443ff};
+                if (!memcmp(tinfl,expected,sizeof expected)) {
+                    probe_add(&g_mod[k],0x8dc474,-1,NULL);
+                    dm_mcsm_tinfl_set_original(g_probe[g_nprobe-1].slot);
+                    g_mcsm_tinfl_at=(uint64_t)tinfl;
+                } else LOG("MCSM tinfl: entry mismatch; original decoder retained");
+            }
+            break;
+        }
+    }
     const char *frames = getenv("DM_PROBE_FRAMES");
     if (frames) {
         char *end; g_probe_frame_first = strtoull(frames, &end, 10);
@@ -438,7 +542,79 @@ void probe_install(void) {
             }
         }
     }
+    // Bounded, opt-in resource tracing for this exact game build. Only probe
+    // entries whose first instruction is safe to execute from a trampoline.
+    if (getenv("DM_MCSM_RESOURCE_TRACE") && !strcmp(DM_GAME_ID,"010059C002AC2000") &&
+        !strcmp(dm_main_build(),"c030115577de4703e8bdcf85eccf440f")) {
+        static const struct { uint64_t off; uint32_t insn; long dump; } specs[] = {
+            {0x8c15cc,0xa9bc5ff8,(1L<<25)}, // TTArchive2::OpenResource: x1 = Symbol*
+            {0x8c091c,0xa9ba6ffc,-1},      // TTArchive2::Activate
+            {0x8c19d0,0xf81e0ff3,-1},      // TTArchive2::Deactivate
+            {0x138ca0,0xf81a0ffb,-1},      // DataStreamContainer::Read
+            {0x340c94,0xf81c0ff7,(1L<<25)}, // JobIO::AsyncRead, DataStreamOp*
+            {0x340ce4,0xf90002d7,-1},      // AsyncRead: x23 job, x22 return handle slot
+            {0x341030,0xf81a0ffb,(1L<<25)}, // JobIO::AsyncDecompress, DecompressOp*
+            {0x3411a4,0xf9000275,(20L<<25)}, // AsyncDecompress: x21 job, x20 predecessor handle*
+            {0x33ff3c,0xa9bc5ff8,-1},      // DecompressJob::PerformOperation
+            {0x340060,0xa9437bfd,(19L<<25)|0x10}, // after job result store: x19=job, x22=result
+            {0x342010,0x39405008,0x10},      // filtered _ReleaseJob(job,count)
+            {0x33fdac,0xa9be4ff4,0x80},     // DecompressJob destructor: allocator/output pointers
+            {0x33fe74,0xf81d0ff5,0x80},     // DecompressJob deleting destructor: allocator/output
+            {0x33fea8,0xf9404661,(19L<<25)|0x80}, // before owned-output release call
+            {0x33feb4,0xf942f108,(19L<<25)|0x80}, // after owned-output release call
+            {0x1396f8,0xf81d0ff5,0x8},      // filtered container-cache InternalFree
+            {0x1396e8,0xa9427bfd,(19L<<25)|0x8}, // filtered cache allocation return
+            {0x000aa0,0xf81d0ff5,-1},      // filtered PlatformHeap::Free(this,ptr)
+            {0x000b7c,0xaa1303e1,-1},      // filtered, immediately before Heap::Free
+            {0x000b84,0xa9427bfd,-1},      // filtered, after Heap::Free or skipped branch
+            {0x345bec,0xf81b0ff9,(1L<<25)|0x10}, // _Signal: x1 job, job result/flags
+            {0x345b94,0xf9400028,(1L<<25)}, // JobScheduler::_AsyncCancel: x1 handle*
+            {0x8be144,0xf81c0ff7,-1},      // ResourceBundle async read callback
+            {0x8bc358,0xa9bb67fa,-1},      // ResourceBundle resource destruction
+            {0x13ee3c,0xa9be4ff4,0x30},    // tracked DataStreamMemory destructor
+            {0x13eeb8,0xa9be4ff4,0x30},    // tracked deleting destructor
+        };
+        if (!getenv("DM_PROBE_LIMIT")) g_probe_limit=500;
+        for (int k=0;k<g_nmod;k++) if (!strcmp(g_mod[k].name,"main")) {
+            for (unsigned j=0;j<sizeof specs/sizeof specs[0];j++) {
+                uint64_t at=(uint64_t)g_mod[k].base+specs[j].off; int exists=0;
+                for (int i=0;i<g_nprobe;i++) if (g_probe[i].at==at) exists=1;
+                if (!exists && g_nprobe>=MAX_PROBE) { LOG("MCSM resource trace: probe capacity reached; remaining points skipped"); break; }
+                if (!exists && *(uint32_t *)at==specs[j].insn) { probe_add(&g_mod[k],specs[j].off,specs[j].dump,NULL); exists=1; }
+                else if (!exists) LOG("MCSM resource trace: signature mismatch at main+%#llx",(unsigned long long)specs[j].off);
+                if (exists) {
+                    if (specs[j].off==0x3411a4) g_resource_submit_at=at;
+                    if (specs[j].off==0x33ff3c) g_resource_perform_at=at;
+                    if (specs[j].off==0x345bec) g_resource_signal_at=at;
+                    if (specs[j].off==0x342010) g_resource_release_at=at;
+                    if (specs[j].off==0x13ee3c) g_resource_stream_dtor1=at;
+                    if (specs[j].off==0x13eeb8) g_resource_stream_dtor2=at;
+                    if (specs[j].off==0x1396f8) g_resource_cachefree_at=at;
+                    if (specs[j].off==0x1396e8) g_resource_cachealloc_return_at=at;
+                    if (specs[j].off==0x000aa0) g_resource_heapfree_at=at;
+                    if (specs[j].off==0x000b7c) g_resource_heapcommit_at=at;
+                    if (specs[j].off==0x000b84) g_resource_heapafter_at=at;
+                }
+            }
+            atomic_store(&g_resource_range_enabled,1);
+            LOG("MCSM resource trace: enabled, maximum %u events per point",g_probe_limit);
+            break;
+        }
+    }
     if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); sys_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
+    if (g_mcsm_tinfl_at) {
+        extern int dm_mcsm_tinfl_differential(void *, int); extern void dm_mcsm_tinfl_set_host_enabled(int);
+        for (int i=0;i<g_nprobe;i++) if (g_probe[i].at==g_mcsm_tinfl_at) {
+            uint64_t started=now_ns();
+            int verified=dm_mcsm_tinfl_differential(g_probe[i].slot,getenv("DM_MCSM_TINFL_VERIFY") != NULL);
+            if (getenv("DM_MCSM_TINFL_TEST_FAIL")) verified=0;
+            LOG("MCSM tinfl: startup compatibility test %.1f ms",(now_ns()-started)/1e6);
+            const char *host=getenv("DM_MCSM_TINFL_HOST");
+            if (verified && (!host || strcmp(host,"0"))) { dm_mcsm_tinfl_set_host_enabled(1); LOG("MCSM tinfl: independent host state machine enabled for all calls"); }
+            else LOG("MCSM tinfl: guest decoder retained%s", verified ? " by request" : "; compatibility self-test failed");
+            break;
+        }
+    }
     watch_install();
 #endif
 }

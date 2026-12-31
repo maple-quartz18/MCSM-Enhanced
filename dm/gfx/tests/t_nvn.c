@@ -2755,6 +2755,9 @@ int main(void) {
         mtl_present_flush();
     }
 
+    extern int dm_test_bc3_first_snapshot(void);
+    EXPECT("BC3 first upload rejects changed pool and layout", 1, dm_test_bc3_first_snapshot());
+
     // 7. Unimplemented functions: return 0, report a failure, report only once
     // Exercise a real thunk while installing a stub only for this test.
     unsigned ui = 0; while (strcmp(nvn_names[ui], "nvnBufferBuilderGetDevice")) ui++;

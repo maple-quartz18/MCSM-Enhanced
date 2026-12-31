@@ -1533,3 +1533,16 @@ yaz0-asan: t_yaz0_asan
 .PHONY: clean
 clean:
 	rm -rf build
+
+# A self-contained GPU raw-DEFLATE + Metal I/O regression test. Pass ROMFS and
+# EVIDENCE to additionally load the locally owned MCSM archive's 17 chunks.
+.PHONY: check_t_deflate_gpu
+check_t_deflate_gpu:
+	python3 test_deflate_gpu.py $(if $(ROMFS),--romfs '$(ROMFS)' --evidence '$(EVIDENCE)',)
+
+.PHONY: check_t_mcsm_tinfl_forward
+check_t_mcsm_tinfl_forward: build/t_mcsm_tinfl_forward
+	build/t_mcsm_tinfl_forward
+build/t_mcsm_tinfl_forward: t_mcsm_tinfl_forward.m ../tex/mcsm_gpu_deflate.m ../tex/mcsm_tinfl115.c ../tex/mcsm_tinfl115.h ../tex/mcsm_deflate_allowlist.h
+	@mkdir -p build
+	$(CLANG) -O1 -g -Wall -Werror -fobjc-arc -I../../host -I../nvn/include -o $@ t_mcsm_tinfl_forward.m ../tex/mcsm_gpu_deflate.m ../tex/mcsm_tinfl115.c -framework Foundation -framework Metal -lz

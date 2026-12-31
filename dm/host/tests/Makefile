@@ -822,3 +822,10 @@ coverage:
 	@$(call cov_export,$(B)/cov)
 # loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 $(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h
+
+$(B)/t_metal_io_bc3_archive: t_metal_io_bc3_archive.m ../romfs_metal_io.m ../romfs_metal_io.h ../../gfx/tex/nvn_deswizzle.c ../../gfx/nvn/nvn_tex.c | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -fobjc-arc -DDM_METAL_IO_TEST -I../../gfx/nvn/include -o $@ t_metal_io_bc3_archive.m ../romfs_metal_io.m ../../gfx/tex/nvn_deswizzle.c ../../gfx/nvn/nvn_tex.c -framework Foundation -framework Metal -lz
+
+.PHONY: check_t_metal_io_bc3_archive
+check_t_metal_io_bc3_archive: $(B)/t_metal_io_bc3_archive
+	MTL_DEBUG_LAYER=1 $(B)/t_metal_io_bc3_archive

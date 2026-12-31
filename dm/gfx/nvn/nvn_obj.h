@@ -394,6 +394,7 @@ void mtl_reg_image(int id, const tex_t *t, const view_t *v);   // RegisterImage 
 void mtl_tex_pool_move(int from, int to, int n);            // a texture pool's IDs get another range of the host table (under the submission lock)
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void mtl_tex_cpu_written(const tex_t *t);
+void mtl_tex_capture_bc3_write(const tex_t *t, const uint8_t *src, size_t row);
 void mtl_tex_linear_cpu_written(const tex_t *t);   // the same for a linear texture, except one viewed on its pool's buffer, which reads its storage itself (tex_linear)
 int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb);   // direct linear staging for sub-region WriteTexels onto an already-uploaded packaged texture: 1 = staged for GPU blit, 0 = fall back to guest storage
 void mtl_wt_stats(uint64_t *blits, uint64_t *bytes);

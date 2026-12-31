@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include <sys/stat.h>
 #include "romfs_metal_io.h"
+// The game-specific shared-page path can enable read-ahead by default.
+__attribute__((weak)) int dm_mcsm_direct_auto_enable(void) { return 0; }
 
 // Four 256 KiB Metal buffers and one bit per cached byte (128 KiB total).
 // A stream may occupy at most two slots so another active entry can prefetch.
@@ -125,7 +127,7 @@ static IOStream *dm_io_stream(DMRomReadAhead *cache, uint64_t base, uint64_t len
 void *dm_io_open(const char *path, int fd) {
     @autoreleasepool {
         const char *enabled = getenv("DM_METAL_IO");
-        if (!enabled || strcmp(enabled, "1")) return NULL;
+        if (enabled ? strcmp(enabled, "1") : !dm_mcsm_direct_auto_enable()) return NULL;
         struct stat st, disk;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) return NULL;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

@@ -6845,7 +6845,7 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         }
         int ok = 1;
         for (int z = 0; z < nz && ok; z++) { unsigned layer, slice; region_image(t, layer0, r, z, &layer, &slice); ok = !write_region_bl(t, level, layer, slice, r, src + (size_t)z * img0, row0, bw, bh, bpb); }
-        if (ok) { mtl_tex_storage_cpu_written(t); mtl_tex_cpu_written(t); return; }
+        if (ok) { mtl_tex_storage_cpu_written(t); mtl_tex_cpu_written(t); if (whole_l0 && nz == 1 && bw == 4 && bh == 4 && bpb == 16) mtl_tex_capture_bc3_write(t, src, row0); return; }
     }
     size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh;
