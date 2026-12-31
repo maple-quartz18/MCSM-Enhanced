@@ -247,6 +247,23 @@ static int64_t img_find(const romfs_img *m, const char *rest) {
     }
     return (int64_t)k;
 }
+#ifdef DM_MAC_METAL_IO
+// Match the actual SDK handle. A loose file or a mod overlay may have the
+// same name and offsets as the packaged archive but different contents.
+int dm_fs_matches_romfs_entry(uint64_t handle, const char *path, uint64_t length) {
+    uint64_t h = FH_IN(handle);
+    if (!IMG_H(h) || FH_OUT(h) != handle) return 0;
+    int mi = IMG_M(h);
+    pthread_mutex_lock(&g_lock);
+    const mount_t *m = mi < g_nmnt ? &g_mnt[mi] : NULL;
+    uint32_t k = IMG_K(h);
+    int matches = m && mnt_named(m, "rom") && m->img && k < m->img->n &&
+                  m->img->e[k].type == 1 && !m->img->e[k].flags &&
+                  m->img->e[k].b == length && img_find(m->img, path) == k;
+    pthread_mutex_unlock(&g_lock);
+    return matches;
+}
+#endif
 // Horizon's file system accessor turns each backslash in a path into a slash before it normalizes the path (FileSystemAccessor::SetUpPath, InitializeWithReplaceBackslash),
 // on every mount but the PC host's: Metroid Prime 4 (SDK 19) names its RomFS files rom:\StartupUI.pak. Each guest path resolver takes p through here first: p itself, or
 // its copy in buf with slashes (a path too long for buf is left as it is, and is not found)

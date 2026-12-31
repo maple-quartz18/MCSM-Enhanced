@@ -17,6 +17,7 @@ static id<MTLDevice> gpu_device;
 static id<MTLComputePipelineState> gpu_pipeline;
 static id<MTLCommandQueue> gpu_queue;
 static id<MTLComputePipelineState> gpu_gather;
+static dispatch_semaphore_t gather_slots;
 // Each verified GPU-decoded page is immutable and bounded. Chunk identity and
 // every selected byte are checked again before the GPU texture upload.
 enum { MCSM_PAGE_CACHE=64, MCSM_PAGE_BYTES=65536 };
@@ -33,12 +34,13 @@ void dm_mcsm_test_gather_gate_reset(void) { test_gather_captured=nil; test_gathe
 #endif
 static void mcsm_page_publish(id<MTLBuffer> buffer,unsigned chunk) {
     pthread_mutex_lock(&page_lock);
-    unsigned slot=0;
+    unsigned slot=MCSM_PAGE_CACHE, empty=MCSM_PAGE_CACHE, oldest=0;
     for (unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
         if (page_cache[i].buffer && page_cache[i].chunk==chunk) {slot=i;break;}
-        if (!page_cache[i].buffer) {slot=i;break;}
-        if (page_cache[i].order<page_cache[slot].order) slot=i;
+        if (!page_cache[i].buffer) { if (empty==MCSM_PAGE_CACHE) empty=i; continue; }
+        if (!page_cache[oldest].buffer || page_cache[i].order<page_cache[oldest].order) oldest=i;
     }
+    if (slot==MCSM_PAGE_CACHE) slot=empty<MCSM_PAGE_CACHE ? empty : oldest;
     if (page_cache[slot].buffer) CFRelease(page_cache[slot].buffer);
     page_cache[slot]=(mcsm_gpu_page){(void *)CFBridgingRetain(buffer),++page_order,chunk};
     pthread_mutex_unlock(&page_lock);
@@ -106,6 +108,7 @@ int dm_mcsm_deflate_prepare(void) {
         gpu_queue=gpu_pipeline ? [gpu_device newCommandQueue] : nil;
         id<MTLFunction> gather=[lib newFunctionWithName:@"mcsm_gather_texture"];
         gpu_gather=gather ? [gpu_device newComputePipelineStateWithFunction:gather error:&error] : nil;
+        if (gpu_gather) gather_slots=dispatch_semaphore_create(4);
         if (!gpu_queue) LOG("MCSM GPU inflate unavailable; retaining guest decompressor");
     });
     return gpu_queue != nil;
@@ -132,15 +135,248 @@ static id<MTLBuffer> gpu_decode(const uint8_t *src, uint32_t src_len, uint32_t o
         return out;
     }
 }
+typedef struct {
+    const char *name;
+    unsigned first_page, first_offset, archive_block, physical_start;
+    uint8_t digest[32];
+} texture_layout;
+static const texture_layout texture_layouts[] = {
+    {"ui_boot_skydomeDayBlue", 0, MCSM_DIRECT_PAGE_OFFSET, 44, 439619, {0x07,0x55,0xb6,0xb4,0x4b,0xbd,0x5f,0xf0,0x7a,0xe9,0x2d,0xd9,0x14,0x58,0x2b,0x64,0x46,0x23,0xf5,0x5b,0x8d,0x01,0x32,0xa1,0xaa,0x3c,0x8a,0x24,0x9e,0xb0,0x55,0x45}},
+    {"ui_boot_title", 17, MCSM_TITLE_PAGE_OFFSET, 174, 1084678, {0xb3,0x8c,0x4c,0xa7,0xfc,0xf6,0xf0,0x67,0xff,0x7c,0x79,0x46,0x77,0xe0,0x11,0x7c,0x28,0xad,0xa6,0xc2,0x70,0x1f,0x0a,0xb6,0x5c,0xf1,0x6d,0x8a,0xfc,0xab,0xb4,0xd7}},
+};
+
+static unsigned find_texture_layout(const uint8_t digest[32]) {
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; i++)
+        if (!memcmp(digest, texture_layouts[i].digest, 32)) return i;
+    return sizeof texture_layouts / sizeof texture_layouts[0];
+}
+
+// One compressed ReadJob feeds the original async container task. Only its
+// worker waits for the batch. No Metal work or allocation occurs in a trap.
+enum { MCSM_MAX_TRANSFERS = 4 };
+typedef struct {
+    const void *job, *texture;
+    uint64_t serial, generation;
+    uint8_t *destination;
+    const texture_layout *layout;
+    uint32_t compressed_length;
+    int verify, started;
+    uint8_t before[CC_SHA256_DIGEST_LENGTH];
+    dm_mcsm_payload payload;
+} mcsm_transfer;
+
+static mcsm_transfer transfers[MCSM_MAX_TRANSFERS];
+static pthread_mutex_t transfer_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t next_generation;
+static _Atomic unsigned ready_count;
+
+static mcsm_transfer *find_transfer(const void *job) {
+    for (unsigned i = 0; i < MCSM_MAX_TRANSFERS; ++i)
+        if (transfers[i].job == job) return &transfers[i];
+    return NULL;
+}
+
+int dm_mcsm_transfer_begin(const void *job, const void *texture, uint64_t serial,
+                           uint8_t *destination, unsigned block, unsigned offset,
+                           const uint64_t *physical, uint32_t *compressed_length) {
+    if (!job || !texture || !serial || !destination || !physical || !compressed_length) return 0;
+    const texture_layout *layout = NULL;
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
+        if (texture_layouts[i].archive_block == block && texture_layouts[i].first_offset == offset)
+            layout = &texture_layouts[i];
+    }
+    if (!layout || physical[0] != layout->physical_start) return 0;
+    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+        if (physical[i + 1] != physical[i] + mcsm_deflate_pages[layout->first_page+i].len) return 0;
+    }
+    mcsm_transfer request = {
+        .job = job, .texture = texture, .serial = serial, .destination = destination, .layout = layout,
+        .compressed_length = (uint32_t)(physical[MCSM_TEXTURE_PAGES] - physical[0]),
+        .verify = getenv("DM_MCSM_TEXTURE_TRACE") != NULL
+    };
+    if (request.verify) CC_SHA256(destination, MCSM_TEXTURE_BYTES, request.before);
+    pthread_mutex_lock(&transfer_lock);
+    mcsm_transfer *slot = find_transfer(NULL);
+    for (unsigned i = 0; i < MCSM_MAX_TRANSFERS; ++i) {
+        if (transfers[i].job == job || transfers[i].texture == texture ||
+            transfers[i].destination == destination) slot = NULL;
+    }
+    if (slot) {
+        request.generation = ++next_generation;
+        *slot = request;
+    }
+    pthread_mutex_unlock(&transfer_lock);
+    if (!slot) return 0;
+    *compressed_length = request.compressed_length;
+    if (request.verify)
+        LOG("MCSM transfer: %s ser=%llu single read offset=%u length=%u",
+            layout->name, (unsigned long long)serial, layout->physical_start, request.compressed_length);
+    return 1;
+}
+
+// Offset the first decoded page so the BC3 payload itself starts on a Metal
+// blit boundary. Overlapping DEFLATE copies remain local to each 64 KiB page.
+static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const uint8_t *compressed,
+                                         size_t *source_offset) {
+    if (getenv("DM_MCSM_GPU_INFLATE_TEST_FAIL") || !dm_mcsm_deflate_prepare()) return nil;
+    const texture_layout *layout = request->layout;
+    const unsigned padding = (256u - (layout->first_offset & 255u)) & 255u;
+    struct McsmGpuJob jobs[MCSM_TEXTURE_PAGES];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    unsigned cursor = 0;
+    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+        const mcsm_deflate_known *page = &mcsm_deflate_pages[layout->first_page + i];
+        CC_SHA256(compressed + cursor, page->len, digest);
+        if (memcmp(digest, page->compressed, sizeof digest)) return nil;
+        jobs[i] = (struct McsmGpuJob){cursor, page->len, padding + i*MCSM_PAGE_BYTES, MCSM_PAGE_BYTES};
+        cursor += page->len;
+    }
+    id<MTLBuffer> input = [gpu_device newBufferWithBytes:compressed length:cursor options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output = [gpu_device newBufferWithLength:padding + MCSM_TEXTURE_PAGES*MCSM_PAGE_BYTES
+                                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> status = [gpu_device newBufferWithLength:MCSM_TEXTURE_PAGES*sizeof(int32_t)
+                                              options:MTLResourceStorageModeShared];
+    if (!input || !output || !status) return nil;
+    memset(status.contents, 0xff, status.length);
+    id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) return nil;
+    const uint32_t count = MCSM_TEXTURE_PAGES;
+    [encoder setComputePipelineState:gpu_pipeline];
+    [encoder setBuffer:input offset:0 atIndex:0];
+    [encoder setBuffer:output offset:0 atIndex:1];
+    [encoder setBytes:jobs length:sizeof jobs atIndex:2];
+    [encoder setBuffer:status offset:0 atIndex:3];
+    [encoder setBytes:&count length:sizeof count atIndex:4];
+    [encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder endEncoding];
+    [command commit];
+    dm_thread_native_wait(1);
+    [command waitUntilCompleted];
+    dm_thread_native_wait(0);
+    if (command.status != MTLCommandBufferStatusCompleted || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL")) return nil;
+    const uint8_t *bytes = output.contents;
+    for (unsigned i = 0; i < count; ++i) {
+        if (((const int32_t *)status.contents)[i] != MCSM_PAGE_BYTES) return nil;
+        CC_SHA256(bytes + jobs[i].dst, MCSM_PAGE_BYTES, digest);
+        if (memcmp(digest, mcsm_deflate_pages[layout->first_page+i].decoded, sizeof digest)) return nil;
+    }
+    *source_offset = padding + layout->first_offset;
+    CC_SHA256(bytes + *source_offset, MCSM_TEXTURE_BYTES, digest);
+    return memcmp(digest, layout->digest, sizeof digest) ? nil : output;
+}
+
+// Reuse the same compressed read on failure. Run the original page wrapper
+// into scratch first so a failed block cannot leave a partially filled lock.
+static uint8_t *recover_texture(const mcsm_transfer *request, const uint8_t *compressed) {
+    if (!guest_page) return NULL;
+    uint8_t *scratch = malloc(MCSM_TEXTURE_PAGES * MCSM_PAGE_BYTES);
+    if (!scratch) return NULL;
+    const uint32_t size = MCSM_PAGE_BYTES;
+    for (unsigned i = 0; i < MCSM_TEXTURE_PAGES; ++i) {
+        const mcsm_deflate_known *page = &mcsm_deflate_pages[request->layout->first_page+i];
+        if (!guest_page(scratch + i*size, &size, compressed, page->len)) {
+            free(scratch);
+            return NULL;
+        }
+        compressed += page->len;
+    }
+    return scratch;
+}
+
+int dm_mcsm_transfer_complete(const void *job, const uint8_t *compressed, size_t length) {
+    if (!job || !compressed) return 0;
+    pthread_mutex_lock(&transfer_lock);
+    mcsm_transfer *slot = find_transfer(job);
+    if (!slot || slot->started || length != slot->compressed_length) {
+        pthread_mutex_unlock(&transfer_lock);
+        return 0;
+    }
+    slot->started = 1;
+    mcsm_transfer request = *slot;
+    pthread_mutex_unlock(&transfer_lock);
+    @autoreleasepool {
+        size_t offset = 0;
+        id<MTLBuffer> buffer = decode_texture_batch(&request, compressed, &offset);
+        uint8_t *scratch = buffer ? NULL : recover_texture(&request, compressed);
+        // An old completion cannot write into a reused lock or supersede a
+        // new request, even if all guest addresses have been recycled.
+        pthread_mutex_lock(&transfer_lock);
+        if (slot->job != job || slot->generation != request.generation) {
+            pthread_mutex_unlock(&transfer_lock);
+            free(scratch);
+            return 0;
+        }
+        if (buffer) {
+            slot->payload = (dm_mcsm_payload){(void *)CFBridgingRetain(buffer),
+                (const uint8_t *)buffer.contents + offset, offset};
+            atomic_fetch_add(&ready_count, 1);
+        } else if (scratch) {
+            dm_guest_write_prepare(request.destination, MCSM_TEXTURE_BYTES);
+            memcpy(request.destination, scratch + request.layout->first_offset, MCSM_TEXTURE_BYTES);
+        }
+        pthread_mutex_unlock(&transfer_lock);
+        if (!buffer) {
+            int ok = scratch != NULL;
+            free(scratch);
+            LOG("MCSM transfer: %s ser=%llu CPU fallback %s", request.layout->name,
+                (unsigned long long)request.serial, ok ? "complete" : "failed");
+            return ok;
+        }
+        LOG("MCSM transfer: %s ser=%llu GPU batch verified pages=%u bytes=%u",
+            request.layout->name, (unsigned long long)request.serial, MCSM_TEXTURE_PAGES, MCSM_TEXTURE_BYTES);
+        return 1;
+    }
+}
+
+dm_mcsm_payload dm_mcsm_transfer_take(const void *texture, uint64_t serial, const void *destination) {
+    if (!atomic_load(&ready_count)) return (dm_mcsm_payload){0};
+    mcsm_transfer matched = {0};
+    pthread_mutex_lock(&transfer_lock);
+    for (unsigned i = 0; i < MCSM_MAX_TRANSFERS; ++i) {
+        mcsm_transfer *slot = &transfers[i];
+        if (slot->texture != texture || slot->serial != serial || slot->destination != destination ||
+            !slot->payload.buffer) continue;
+        matched = *slot;
+        *slot = (mcsm_transfer){0};
+        atomic_fetch_sub(&ready_count, 1);
+        break;
+    }
+    pthread_mutex_unlock(&transfer_lock);
+    if (matched.verify) {
+        uint8_t after[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(destination, MCSM_TEXTURE_BYTES, after);
+        LOG("MCSM transfer: %s ser=%llu NVN take, guest lock %s", matched.layout->name,
+            (unsigned long long)serial, memcmp(after, matched.before, sizeof after) ? "changed" : "unchanged");
+    }
+    return matched.payload;
+}
+
+void dm_mcsm_transfer_end(const void *job) {
+    if (!job) return;
+    void *buffer = NULL;
+    pthread_mutex_lock(&transfer_lock);
+    mcsm_transfer *slot = find_transfer(job);
+    if (slot) {
+        buffer = slot->payload.buffer;
+        if (buffer) atomic_fetch_sub(&ready_count, 1);
+        *slot = (mcsm_transfer){0};
+    }
+    pthread_mutex_unlock(&transfer_lock);
+    if (buffer) CFRelease(buffer);
+}
+
 // Return a GPU-generated staging buffer by gathering the SAME decoded page
 // buffers that supplied the guest. Verified archive chunk IDs and every byte
 // must match the snapshot, so stale buffers or missing pages fail shut.
-void *dm_mcsm_direct_texture(const uint8_t *guest,const uint8_t *expected,size_t len) {
-    static const uint8_t want[32]={0x07,0x55,0xb6,0xb4,0x4b,0xbd,0x5f,0xf0,0x7a,0xe9,0x2d,0xd9,0x14,0x58,0x2b,0x64,0x46,0x23,0xf5,0x5b,0x8d,0x01,0x32,0xa1,0xaa,0x3c,0x8a,0x24,0x9e,0xb0,0x55,0x45};
+void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t len) {
     const char *enabled=getenv("DM_MCSM_DIRECT_GPU");
     if ((enabled && !strcmp(enabled,"0")) || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") || !guest || !expected || len!=1048576 ||
         (uintptr_t)guest>UINTPTR_MAX-len || !dm_mcsm_deflate_prepare() || !gpu_gather) return NULL;
-    unsigned char hash[32]; CC_SHA256(expected,(CC_LONG)len,hash); if(memcmp(hash,want,32)) return NULL;
+    unsigned char hash[32]; CC_SHA256(expected,(CC_LONG)len,hash);
+    unsigned layout = find_texture_layout(hash);
+    if (layout == sizeof texture_layouts / sizeof texture_layouts[0]) return NULL;
+    unsigned first_page = texture_layouts[layout].first_page;
     @autoreleasepool {
         NSMutableArray<id<MTLBuffer>> *buffers=[NSMutableArray array];
         struct {uint32_t src,dst,len;} parts[MCSM_PAGE_CACHE]; unsigned count=0; size_t pos=0;
@@ -149,7 +385,7 @@ void *dm_mcsm_direct_texture(const uint8_t *guest,const uint8_t *expected,size_t
         // pages before the resource copy. Map by verified archive chunk and
         // compare every selected byte to the game's linear texture snapshot.
         while (pos<len && count<17) {
-            unsigned chunk=count; size_t off=chunk==0 ? MCSM_DIRECT_PAGE_OFFSET : 0;
+            unsigned chunk=first_page+count; size_t off=count==0 ? texture_layouts[layout].first_offset : 0;
             size_t n=MIN(len-pos,(size_t)MCSM_PAGE_BYTES-off); int best=-1;
             for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
                 mcsm_gpu_page *p=&page_cache[i]; if(!p->buffer || p->chunk!=chunk) continue;
@@ -173,34 +409,68 @@ void *dm_mcsm_direct_texture(const uint8_t *guest,const uint8_t *expected,size_t
 #endif
         id<MTLBuffer> result=[gpu_device newBufferWithLength:len options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb=[gpu_queue commandBuffer]; if(!result || !cb) return NULL;
+        id<MTLComputeCommandEncoder> gather=[cb computeCommandEncoder];
+        if(!gather) return NULL;
+        [gather setComputePipelineState:gpu_gather];
+        [gather setBuffer:result offset:0 atIndex:1];
         for(unsigned k=0;k<count;k++) {
-            id<MTLComputeCommandEncoder> gather=[cb computeCommandEncoder]; if(!gather) return NULL;
             uint32_t src=parts[k].src, bytes=parts[k].len, dst=parts[k].dst;
-            [gather setComputePipelineState:gpu_gather]; [gather setBuffer:buffers[k] offset:0 atIndex:0]; [gather setBuffer:result offset:0 atIndex:1];
-            [gather setBytes:&src length:4 atIndex:2]; [gather setBytes:&bytes length:4 atIndex:3]; [gather setBytes:&dst length:4 atIndex:4];
-            [gather dispatchThreads:MTLSizeMake(bytes,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; [gather endEncoding];
+            [gather setBuffer:buffers[k] offset:0 atIndex:0];
+            [gather setBytes:&src length:4 atIndex:2];
+            [gather setBytes:&bytes length:4 atIndex:3];
+            [gather setBytes:&dst length:4 atIndex:4];
+            [gather dispatchThreads:MTLSizeMake(bytes,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
         }
-        [cb commit]; dm_thread_native_wait(1); [cb waitUntilCompleted]; dm_thread_native_wait(0);
-        if(cb.status!=MTLCommandBufferStatusCompleted) return NULL;
-        CC_SHA256(result.contents,(CC_LONG)len,hash);
-        if(memcmp(hash,want,32) || memcmp(result.contents,expected,len)) return NULL;
+        [gather endEncoding];
+        if (dispatch_semaphore_wait(gather_slots, DISPATCH_TIME_NOW)) return NULL;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            (void)finished;
+            dispatch_semaphore_signal(gather_slots);
+        }];
+        [cb commit];
+        return (void *)CFBridgingRetain(@[cb,result,buffers,@(layout)]);
+    }
+}
+
+// Consumes the ticket. An unfinished or failed gather leaves the original
+// snapshot available for CPU staging without blocking the submission thread.
+void *dm_mcsm_gather_take(void *ticket,const uint8_t *expected,size_t len) {
+    if(!ticket) return NULL;
+    @autoreleasepool {
+        NSArray *work=CFBridgingRelease(ticket);
+        id<MTLCommandBuffer> cb=work[0];
+        id<MTLBuffer> result=work[1];
+        NSArray<id<MTLBuffer>> *buffers=work[2];
+        unsigned layout=[work[3] unsignedIntValue];
+        unsigned first_page=texture_layouts[layout].first_page;
+        unsigned count=(unsigned)buffers.count;
+        if(cb.status!=MTLCommandBufferStatusCompleted || !expected || len!=result.length ||
+           memcmp(result.contents,expected,len)) return NULL;
         // The completed gather no longer needs the cached pages. Retire only
         // entries still pointing at the selected buffers; a concurrent reload
         // may already have published a newer buffer for the same chunk.
         pthread_mutex_lock(&page_lock);
         for(unsigned k=0;k<count;k++) for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
-            if(page_cache[i].buffer==(__bridge void *)buffers[k] && page_cache[i].chunk==k) {
+            if(page_cache[i].buffer==(__bridge void *)buffers[k] && page_cache[i].chunk==first_page+k) {
                 CFRelease(page_cache[i].buffer); page_cache[i]=(mcsm_gpu_page){0}; break;
             }
         }
         pthread_mutex_unlock(&page_lock);
-        LOG("MCSM shared GPU pages: reused %u decoded buffers, no extra archive read or inflate",count);
+        LOG("MCSM shared GPU pages: reused %u decoded buffers, no extra archive read or inflate (%s)",count,texture_layouts[layout].name);
         return (void *)CFBridgingRetain(result);
     }
 }
 #if defined(DM_MCSM_PAGE_CACHE_TEST)
+void *dm_mcsm_direct_texture(const uint8_t *guest,const uint8_t *expected,size_t len) {
+    void *ticket=dm_mcsm_gather_submit(guest,expected,len);
+    if(!ticket) return NULL;
+    NSArray *work=(__bridge NSArray *)ticket;
+    id<MTLCommandBuffer> cb=work[0];
+    [cb waitUntilCompleted];
+    return dm_mcsm_gather_take(ticket,expected,len);
+}
 int dm_mcsm_test_page_publish(unsigned chunk,const uint8_t *bytes) {
-    if (!bytes || chunk>=17 || !dm_mcsm_deflate_prepare()) return 0;
+    if (!bytes || chunk>=sizeof mcsm_deflate_pages / sizeof mcsm_deflate_pages[0] || !dm_mcsm_deflate_prepare()) return 0;
     id<MTLBuffer> buffer=[gpu_device newBufferWithBytes:bytes length:MCSM_PAGE_BYTES options:MTLResourceStorageModeShared];
     if (!buffer) return 0; mcsm_page_publish(buffer,chunk); return 1;
 }
@@ -208,6 +478,13 @@ unsigned dm_mcsm_test_page_count(void) {
     unsigned n=0; pthread_mutex_lock(&page_lock);
     for (unsigned i=0;i<MCSM_PAGE_CACHE;i++) n+=page_cache[i].buffer!=NULL;
     pthread_mutex_unlock(&page_lock); return n;
+}
+void dm_mcsm_test_page_remove(unsigned chunk) {
+    pthread_mutex_lock(&page_lock);
+    for (unsigned i=0;i<MCSM_PAGE_CACHE;i++) if(page_cache[i].buffer && page_cache[i].chunk==chunk) {
+        CFRelease(page_cache[i].buffer); page_cache[i]=(mcsm_gpu_page){0};
+    }
+    pthread_mutex_unlock(&page_lock);
 }
 void dm_mcsm_test_page_clear(void) {
     pthread_mutex_lock(&page_lock);
@@ -223,14 +500,12 @@ int dm_mcsm_deflate_page(uint8_t *dst, const uint32_t *out_size, const uint8_t *
         ((uintptr_t)src < (uintptr_t)dst+*out_size && (uintptr_t)dst < (uintptr_t)src+src_len))
         return guest_page(dst,out_size,src,src_len);
     if (getenv("DM_MCSM_GPU_PAGE_DISABLE")) return guest_page(dst,out_size,src,src_len);
-    // Only streams whose compressed and decoded content were independently
-    // verified for this exact game build take the GPU path. Everything else,
-    // including any other tinfl API mode, remains in the unmodified game.
+    // Known pages have an additional output check and can feed texture
+    // staging. Other complete pages may decode on GPU without entering that cache.
     unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(src,src_len,digest);
     const mcsm_deflate_known *known=NULL;
     for (size_t i=0;i<sizeof mcsm_deflate_pages/sizeof mcsm_deflate_pages[0];i++)
         if (src_len==mcsm_deflate_pages[i].len && !memcmp(digest,mcsm_deflate_pages[i].compressed,sizeof digest)) { known=&mcsm_deflate_pages[i]; break; }
-    if (!known) return guest_page(dst,out_size,src,src_len);
 #if defined(DM_MCSM_RESOURCE_RESULT_TEST)
     // Test-only fault injection for isolated-save experiments.
     static _Atomic int injected_failure;
@@ -242,19 +517,25 @@ int dm_mcsm_deflate_page(uint8_t *dst, const uint32_t *out_size, const uint8_t *
 #endif
     id<MTLBuffer> gpu=gpu_decode(src,src_len,*out_size);
     int valid=gpu!=nil;
-    if (valid) { CC_SHA256(gpu.contents,*out_size,digest); valid=!memcmp(digest,known->decoded,sizeof digest); }
+    if (valid && known) { CC_SHA256(gpu.contents,*out_size,digest); valid=!memcmp(digest,known->decoded,sizeof digest); }
     if (!valid) {
         unsigned n=atomic_fetch_add(&gpu_fallbacks,1)+1;
         if (n<=4 || n%256==0) LOG("MCSM GPU inflate: CPU fallback %u, %u bytes",n,src_len);
         return guest_page(dst,out_size,src,src_len);
     }
     dm_guest_write_prepare(dst,*out_size); memcpy(dst,gpu.contents,*out_size);
+    if (!known) {
+        static _Atomic unsigned other_hits;
+        unsigned n=atomic_fetch_add(&other_hits,1)+1;
+        if (n<=4 || n%256==0) LOG("MCSM GPU inflate: complete page outside texture allowlist %u",n);
+        return 1;
+    }
     mcsm_page_publish(gpu,(unsigned)(known-mcsm_deflate_pages));
     { extern void dm_resource_track_range(const void *,size_t); dm_resource_track_range(dst,*out_size); }
     if (getenv("DM_MCSM_GPU_INFLATE_TRACE")) {
         extern uint64_t g_t0_ns; extern uint64_t now_ns(void); extern uint32_t thr_cur_handle(void);
         LOG("MCSM GPU inflate trace: [%.4fs] T=%x chunk=%u out=%p bytes=%u in=%p in_bytes=%u",
-            (now_ns()-g_t0_ns)/1e9,thr_cur_handle(),(unsigned)(known-mcsm_deflate_pages)+44,dst,*out_size,src,src_len);
+            (now_ns()-g_t0_ns)/1e9,thr_cur_handle(),(unsigned)(known-mcsm_deflate_pages)+(known-mcsm_deflate_pages<17 ? 44 : 157),dst,*out_size,src,src_len);
     }
     unsigned n=atomic_fetch_add(&gpu_hits,1)+1;
     if (n<=20 || n%256==0) LOG("MCSM GPU inflate: verified GPU page %u, %u → %u bytes",n,src_len,*out_size);

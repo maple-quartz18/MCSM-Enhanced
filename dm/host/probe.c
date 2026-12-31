@@ -9,6 +9,8 @@
 #include <mach/mach.h>
 #if !TARGET_OS_IPHONE
 #include <mach/mach_vm.h>   // the write watch (DM_PROBE_WATCH): iOS's SDK has no mach_vm.h
+#include "mcsm_texture_read.h"
+#include "../gfx/tex/mcsm_direct_layout.h"
 #endif
 #include <pthread.h>
 #include <stdatomic.h>
@@ -20,7 +22,7 @@ void crash_set_trap_hook(int (*fn)(ucontext_t *uc));
 #if !TARGET_OS_IPHONE
 // Syntax module:offset[@x0 offset]. Put a brk at the guest address; on hit print x0..x3 (and the readable strings they point to) and a backtrace, then execute the original instruction from a trampoline slot and jump back.
 // The trampoline borrows x16: place probes only at function entries or at points where x16 is dead; the original instruction must not be PC-relative (adr/adrp/b/bl/ldr literal/cbz...).
-#define MAX_PROBE 32
+#define MAX_PROBE 40
 typedef void (*probe_fn)(ucontext_t *uc);
 static struct { uint64_t at; uint32_t *slot; unsigned hits, seen; char name[40]; long dump, dpost; probe_fn fn; int freg; long foff; uint64_t fval; int hreg; } g_probe[MAX_PROBE];   // dpost: @*xN+off+dpost
 
@@ -110,6 +112,7 @@ static void probe_dump_once(void) {
 extern void dm_mcsm_deflate_entry(void);
 extern void dm_mcsm_tinfl_entry(void);
 static uint64_t g_mcsm_deflate_at, g_mcsm_tinfl_at;
+static uint64_t mcsm_helper, mcsm_async_return, mcsm_original_helper;
 // Signal-handler-safe, bounded set of observed decompression job addresses.
 // Addresses may be reused: records remain candidates, not lifetime proof.
 static uint64_t g_resource_submit_at, g_resource_perform_at, g_resource_signal_at, g_resource_release_at;
@@ -153,6 +156,20 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
     uint64_t pc = uc->uc_mcontext->__ss.__pc;
     if (pc == g_mcsm_tinfl_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_tinfl_entry; return 1; }
     if (pc == g_mcsm_deflate_at && pc) { uc->uc_mcontext->__ss.__pc = (uint64_t)dm_mcsm_deflate_entry; return 1; }
+    if (pc && pc == mcsm_helper) {
+        _STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+        // Restrict the stack/ABI adapter to the verified async caller. All
+        // other reads continue directly at the saved first instruction.
+        ss->__pc = mcsm_original_helper;
+        if (ss->__lr == mcsm_async_return && (uint32_t)ss->__x[1] == MCSM_TEXTURE_BYTES &&
+            (uint32_t)ss->__x[4] == 65536 && ss->__x[6] &&
+            ((ss->__x[2] == 44 && ss->__x[5] == MCSM_DIRECT_PAGE_OFFSET) ||
+             (ss->__x[2] == 174 && ss->__x[5] == MCSM_TITLE_PAGE_OFFSET))) {
+            ss->__x[17] = mcsm_original_helper;
+            ss->__pc = (uint64_t)dm_mcsm_texture_read_entry;
+        }
+        return 1;
+    }
     if (pc && (pc==g_resource_submit_at || pc==g_resource_perform_at)) {
         uint64_t job=uc->uc_mcontext->__ss.__x[pc==g_resource_submit_at ? 21 : 0];
         if (job) atomic_store_explicit(&g_resource_jobs[atomic_fetch_add_explicit(&g_resource_job_next,1,memory_order_relaxed)%2048],job,memory_order_relaxed);
@@ -192,7 +209,7 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
         { extern uint64_t g_t0_ns; uint64_t now_ns(void); uint32_t thr_cur_handle(void); ++g_probe[i].hits; fprintf(stderr, "[dm] PROBE %s #%u [%.4fs] F=%llu T=%x", g_probe[i].name, g_probe_every ? g_probe[i].seen : g_probe[i].hits, (now_ns() - g_t0_ns) / 1e9, (unsigned long long)frame, thr_cur_handle()); }
         for (int r = 0; r < 8; r++) { uint64_t v = uc->uc_mcontext->__ss.__x[r]; fprintf(stderr, " x%d=%#llx", r, v); probe_str(v); }
         for (int r = 19; r < 24; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);
-        if (getenv("DM_PROBE_ALL") || getenv("DM_MCSM_RESOURCE_TRACE")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
+        if (getenv("DM_PROBE_ALL") || getenv("DM_MCSM_RESOURCE_TRACE") || getenv("DM_MCSM_TEXTURE_TRACE")) for (int r = 8; r < 19; r++) fprintf(stderr, " x%d=%#llx", r, uc->uc_mcontext->__ss.__x[r]);   // also print x8–x18
         fprintf(stderr, " lr=%#llx", uc->uc_mcontext->__ss.__lr);
         { uint64_t x8 = uc->uc_mcontext->__ss.__x[8]; Dl_info di; fprintf(stderr, " x8=%#llx", x8);   // x8: indirect call targets are often here (probe placed before blr x8)
           if (dladdr((void *)x8, &di) && di.dli_sname) fprintf(stderr, " (%s+%#lx)", di.dli_sname, (unsigned long)(x8 - (uint64_t)di.dli_saddr)); }
@@ -488,6 +505,17 @@ void probe_install(void) {
                     dm_mcsm_deflate_set_original(g_probe[g_nprobe-1].slot);
                     g_mcsm_deflate_at=(uint64_t)at;
                     LOG("MCSM GPU inflate: guarded page wrapper takeover enabled");
+                    const char *snapshot = getenv("DM_NVN_BC3_FIRST_UPLOAD");
+                    if (dm_mcsm_direct_auto_enable() && (!snapshot || !strcmp(snapshot,"1")) &&
+                        !getenv("DM_MCSM_GPU_PAGE_DISABLE")) {
+                        if (dm_mcsm_texture_install(&g_mod[k])) {
+                            probe_add(&g_mod[k], MCSM_READ_HELPER, -1, NULL);
+                            mcsm_original_helper = (uintptr_t)g_probe[g_nprobe-1].slot;
+                            mcsm_async_return = (uintptr_t)g_mod[k].base + MCSM_ASYNC_READ_RETURN;
+                            mcsm_helper = (uintptr_t)g_mod[k].base + MCSM_READ_HELPER;
+                            LOG("MCSM transfer: native texture job adapter enabled");
+                        } else LOG("MCSM transfer: guest ABI mismatch, retaining original requests");
+                    }
                 } else LOG("MCSM GPU inflate: code or GPU unavailable, guest wrapper retained");
             }
             if (!tinfl_takeover || !strcmp(tinfl_takeover,"1")) {
@@ -528,6 +556,10 @@ void probe_install(void) {
                 if (deref && *e3 == '+') post = strtol(e3 + 1, 0, 16);
             }
             char *qm = strchr(c + 1, '?'), *bang = strchr(c + 1, '!');
+            if (mcsm_helper && (uintptr_t)m->base + strtoull(c+1,0,16) == mcsm_helper) {
+                LOG("MCSM transfer: read helper already hooked, skipping duplicate probe");
+                continue;
+            }
             probe_add(m, strtoull(c + 1, 0, 16), dump, NULL);
             g_probe[g_nprobe - 1].dpost = post;
             if (bang && bang[1] == 'x') { g_probe[g_nprobe - 1].hreg = (int)strtol(bang + 2, 0, 10) & 31; probe_heapcfg(); }
@@ -569,6 +601,11 @@ void probe_install(void) {
             {0x000b84,0xa9427bfd,-1},      // filtered, after Heap::Free or skipped branch
             {0x345bec,0xf81b0ff9,(1L<<25)|0x10}, // _Signal: x1 job, job result/flags
             {0x345b94,0xf9400028,(1L<<25)}, // JobScheduler::_AsyncCancel: x1 handle*
+            {0x345bbc,0xf81e0ff3,-1},      // _AsyncCancel: handle predicate passed
+            {0x345bd4,0xa9417bfd,-1},      // _AsyncCancel: mutex acquired
+            {0x33f2e0,0xf9400028,(1L<<25)}, // JobCallbacks::Cancel: x1 handle*
+            {0xe917c,0xf81c0ff7,-1},       // CancelTextureStreaming: x1 texture
+            {0xe91c0,0xf9000aff,-1},       // texture update returned, before list entry is cleared
             {0x8be144,0xf81c0ff7,-1},      // ResourceBundle async read callback
             {0x8bc358,0xa9bb67fa,-1},      // ResourceBundle resource destruction
             {0x13ee3c,0xa9be4ff4,0x30},    // tracked DataStreamMemory destructor
@@ -598,6 +635,41 @@ void probe_install(void) {
             }
             atomic_store(&g_resource_range_enabled,1);
             LOG("MCSM resource trace: enabled, maximum %u events per point",g_probe_limit);
+            break;
+        }
+    }
+    if (getenv("DM_MCSM_TEXTURE_TRACE") && !strcmp(DM_GAME_ID, "010059C002AC2000") &&
+        !strcmp(dm_main_build(), "c030115577de4703e8bdcf85eccf440f")) {
+        static const struct { uint64_t off; uint32_t insn; } points[] = {
+            {0xf3ef0, 0xf940d129}, // contiguous read: x1 destination, w2 length
+            {0xf3f74, 0x8b0a0121}, // row read: destination is x9 + x10
+            {0xf3fd0, 0xaa1a03e0}, // unlock: x26 texture, x1 context
+            {0xf33b0, 0x9100c3e1}, // async read submission: x19 texture
+            {0x13c3fc, 0xa940669a}, // compressed stream: x19 absolute logical offset, w23 requested length
+            {0xf34b0, 0xa9ba6ffc}, // async completion: x0 texture
+            {0xf368c, 0xaa1503e1}, // contiguous callback copy: x0 destination, x2 length
+            {0xf3730, 0xaa1703e2}, // row callback copy: x0 destination, x1 source
+            {0x356fe0, 0xaa1403e0}, // upload call: x3 source, x1 view, x2 region
+            {0x357004, 0xf9400660}, // just before source release check
+        };
+        if (!getenv("DM_PROBE_LIMIT")) g_probe_limit=500;
+        for (int k=0;k<g_nmod;k++) if (!strcmp(g_mod[k].name,"main")) {
+            for (unsigned j=0;j<sizeof points/sizeof points[0];j++) {
+                uint64_t at=(uint64_t)g_mod[k].base+points[j].off;
+                int exists=0;
+                for (int i=0;i<g_nprobe;i++) if (g_probe[i].at==at) exists=1;
+                if (exists) continue;
+                if (g_nprobe>=MAX_PROBE || *(uint32_t *)at!=points[j].insn) {
+                    LOG("MCSM texture trace: skipped main+%#llx", (unsigned long long)points[j].off);
+                    continue;
+                }
+                // x8 is sp+0x10 at submission. Dump the leading request
+                // words at sp+0x30, including the destination at sp+0x38.
+                long dump=-1;
+                if (points[j].off==0xf33b0) dump=(8L<<25)|0x20;
+                if (points[j].off==0x13c3fc) dump=(20L<<25)|0x08; // destination, length
+                probe_add(&g_mod[k],points[j].off,dump,NULL);
+            }
             break;
         }
     }

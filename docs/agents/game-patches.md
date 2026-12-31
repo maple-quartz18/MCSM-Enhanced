@@ -103,7 +103,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 | `structural` |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 0 | 2 | 0 | 0 | `game` ×2 | `structural` |
-| [Minecraft: Story Mode - The Complete Adventure](#minecraft-story-mode---the-complete-adventure) | 0 | 0 | 0 | 0 | 4 | `build` → `game` | `fixed` |
+| [Minecraft: Story Mode - The Complete Adventure](#minecraft-story-mode---the-complete-adventure) | 0 | 0 | 0 | 0 | 5 | `build` → `game` | `fixed` |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` | `fingerprint` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` | `structural` |
 | [NBA 2K26](#nba-2k26) | 0 | 0 | 0 | 1 | 0 | `game` | `structural` |
@@ -607,9 +607,10 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 
 - **1.0.0 `main`** `c0301155…`
   - host [loader.c:1317](../../dm/host/loader.c#L1317): build check
-  - host [probe.c:472](../../dm/host/probe.c#L472): build check
-  - host [probe.c:479](../../dm/host/probe.c#L479): build check
-  - host [probe.c:548](../../dm/host/probe.c#L548): build check
+  - host [probe.c:489](../../dm/host/probe.c#L489): build check
+  - host [probe.c:496](../../dm/host/probe.c#L496): build check
+  - host [probe.c:580](../../dm/host/probe.c#L580): build check
+  - host [probe.c:642](../../dm/host/probe.c#L642): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

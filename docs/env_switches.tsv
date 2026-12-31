@@ -141,7 +141,22 @@ DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz M
 DM_LOCK_SPIN	switch	`=<µs>`: how long `ArbitrateLock` polls a contended lock word before the thread sleeps (default 20; `hle_thread.c`). `0` sleeps at once, as before; `ab` alternates the poll with `DM_AB`
 DM_LONGFRAME	diagnostic	`0` turns off the long-frame log (on by default), a line for a frame over 20 ms or with GPU time over 16.7 ms that is clearly above recent frames
 DM_MAC_COMPOSITED	switch	`auto` (default, Mac): sets `CAMetalLayer.opaque = NO` only in native fullscreen on a mirrored display to work around macOS Direct-to-Display purple-band flicker (`front_mac.m`, issue #1821); `1` forces non-opaque (WindowServer composited) on every display; `0` forces opaque
+DM_MCSM_DIRECT_GPU	diagnostic	Enabled for the verified first-season build. Set to 0 to keep the original container read and use CPU texture staging.
+DM_MCSM_DIRECT_GPU_TEST_FAIL	test	Unset by default. Set to 1 to reject the finished texture batch and exercise CPU recovery from the same compressed read.
+DM_MCSM_GPU_INFLATE	diagnostic	Enabled on the verified first-season build. Set to 0 to disable both the complete-page GPU decoder and the batched texture job.
+DM_MCSM_GPU_INFLATE_TEST_FAIL	test	Unset by default. Set to 1 to simulate GPU decode failure and check CPU recovery.
+DM_MCSM_GPU_INFLATE_TRACE	diagnostic	Unset by default. Set to 1 to trace verified page identities, output ranges and first texture writes.
+DM_MCSM_GPU_PAGE_DISABLE	diagnostic	Unset by default. Set to 1 to exercise streaming tinfl without the page and texture shortcuts.
 DM_MCSM_MOTION_BLUR	switch	Minecraft: Story Mode 1.0.0 motion blur override: `0` disables blur and `1` enables it; unset follows the game. The velocity pass stays available for presentation.
+DM_MCSM_RESOURCE_RESULT_FAIL_TEST	test	Test builds with DM_MCSM_RESOURCE_RESULT_TEST only. Set to 1 to inject one failed page-44 result. Leave unset for normal runs.
+DM_MCSM_RESOURCE_TRACE	diagnostic	`1` enables bounded MCSM resource, async-job, result-store, filtered signal/release and destructor tracing for the verified main build. Defaults to 500 events per point; `DM_PROBE_LIMIT` overrides.
+DM_MCSM_TEXTURE_TRACE	diagnostic	Unset by default. Set to 1 to trace first-season texture requests, completion and NVN writes and compare the original lock before and after delivery.
+DM_MCSM_TINFL_HOST	diagnostic	`0` keeps the guest tinfl implementation even when entry interception is enabled; backend is selected once at startup.
+DM_MCSM_TINFL_SHADOW	diagnostic	Unset by default. Set to 1 with DM_MCSM_TINFL_HOST=0 to compare the independent decoder with the guest complete-page caller.
+DM_MCSM_TINFL_TAKEOVER	diagnostic	`0` disables the MCSM build-verified tinfl entry takeover; defaults on for the supported build after a startup compatibility self-test.
+DM_MCSM_TINFL_TEST_FAIL	test	Unset by default. Set to 1 to simulate startup verification failure and select the guest decoder.
+DM_MCSM_TINFL_TRACE	diagnostic	Unset by default. Set to 1 to log sampled tinfl call counts, flags and status.
+DM_MCSM_TINFL_VERIFY	diagnostic	Unset by default. Set to 1 to run the extended startup streaming differential instead of the short preflight.
 DM_MC_VELOCITY_DIR	path	Directory containing the optional Minecraft: Story Mode velocity shader libraries.
 DM_MEASURE_LOCK	path	`=<file>`: `scripts/regress.py`'s default `--lock`, the measuring lock `scripts/bench.py --lock` shares: held only while a game runs, and the harness's shader builds pause while another process holds it
 DM_MEMSTAT	diagnostic	`=<tsv>` writes one line per second of memory accounting: footprint, Metal allocation and resident and charged memory by region class (guest, code, malloc, gpu, …); on iOS a relative path is under `Documents`, and `Documents/env.txt` can set it
@@ -151,12 +166,6 @@ DM_MEM_CAP_GB	switch	`=<GB>`: the memory watchdog exits when resident memory exc
 DM_MENU_BUTTON	player	iPhone and iPad in-game menu button (startup-only): `dim` (default) dims the draggable gear to 25% after three idle seconds and brightens when touched; `fade` fades it to 0% until any touch reveals it without opening the menu; `off` hides it completely
 DM_METAL_CAPTURE	diagnostic	`=1` makes `build_ipa.sh` produce a build that can write GPU frame captures (`MetalCaptureEnabled` in `Info.plist`), for `DM_GPU_CAPTURE`
 DM_METAL_HUD	player	`1` shows Apple's Metal performance HUD over the game (frame rate, frame and GPU time, memory)
-DM_NVN_BC3_FIRST_UPLOAD	diagnostic	`1` enables the first-upload BC3 snapshot path; `0` disables it. Enabled by default for Minecraft: Story Mode; only complete 1024x1024 BC3 writes qualify. Pool content is verified before direct staging.
-DM_MCSM_TINFL_TAKEOVER	diagnostic	`0` disables the MCSM build-verified tinfl entry takeover; defaults on for the supported build after a startup compatibility self-test.
-DM_MCSM_TINFL_HOST	diagnostic	`0` keeps the guest tinfl implementation even when entry interception is enabled; backend is selected once at startup.
-DM_MCSM_DIRECT_GPU	diagnostic	`0` disables the verified MCSM shared GPU-page texture upload path; enabled by default for the supported build.
-DM_MCSM_RESOURCE_TRACE	diagnostic	`1` enables bounded MCSM resource, async-job, result-store, filtered signal/release and destructor tracing for the verified main build. Defaults to 500 events per point; `DM_PROBE_LIMIT` overrides.
-DM_MCSM_GPU_INFLATE	diagnostic	`1` enables the build-verified MCSM GPU archive page takeover; `0` disables it. Defaults on for supported MCSM build. Only verified pages use GPU; all others use the selected CPU decoder.
 DM_METAL_IO	diagnostic	`1` enables macOS Metal I/O read-ahead for consecutive reads in a read-only RomFS image; `0` uses regular reads. When unset, the supported MCSM build enables it for the direct GPU path, and other games use regular reads. Four 256 KiB windows are shared across entries, at most two per entry. Logs hits, fallbacks, access patterns and unused prefetch on eviction and clean shutdown.
 DM_MIC	player	`1` lets a game use the Mac, iPhone, or iPad microphone through SDK polling/event-based input streams or legacy AudioIn, after OS permission is granted. Off by default. Packed apps ask before launching the host, including with the settings screen hidden
 DM_MIC_DEVICE	player	Core Audio input device UID for Mac microphone capture. Unset or `default` follows the system default. If the selected device is absent, capture uses the system default until it returns
@@ -185,6 +194,7 @@ DM_NVN_ARENA_TRIM	diagnostic	`0` keeps every per-frame arena block of 32 MB or l
 DM_NVN_B2T_SNAP	switch	`0` disables submit-time snapshots of CPU-accessible buffer-to-texture copies so `copy_b2t` reads live pool memory at replay time (on by default; falls back to live pool memory if the GPU wrote the range)
 DM_NVN_BARRIER	switch	How draw passes are ordered: `game` (default) orders passes by the game's own barriers so vertex work can overlap the previous pass's fragments, `full` waits for all earlier GPU work, `ab` alternates with the `DM_AB` phases
 DM_NVN_BARRIER_PRIM	switch	`0` forces `NVN_BARRIER_ORDER_PRIMITIVES_BIT` to take a full pass-entry barrier instead of deferring until a pre-fragment texture/image/write draw (`1` default, `ab` alternates with `DM_AB`)
+DM_NVN_BC3_FIRST_UPLOAD	diagnostic	`1` enables the first-upload BC3 snapshot path; `0` disables it. Enabled by default for Minecraft: Story Mode; only complete 1024x1024 BC3 writes qualify. Pool content is verified before direct staging.
 DM_NVN_BC_ALIAS	diagnostic	Set 0 to send copies to an uncompressed alias instead of its block-compressed storage, for an A/B check; default 1
 DM_NVN_BF_WANT	diagnostic	`=<file>`: appends the key of each fragment shader whose passes could not be merged for lack of a readable-tile version to that file, once per key
 DM_NVN_BIAS_CLAMP	switch	`0` leaves depth-clamped shadow passes on Apple's hardware `setDepthBias` (which clamps before bias); by default (`1`) color-less passes with `SetDepthClamp(1)` and non-zero fill polygon offset and a nil or no-op fragment shader apply polygon offset before clamping via `<key>_bd` and `bias_clamp.metal` (`ab` alternates with `DM_AB`)

@@ -43,7 +43,31 @@ static void *shutdown_worker(void *arg) {
     return NULL;
 }
 
+static void check_archive_identity(void) {
+    img_ent entries[] = {
+        {.a=1, .b=2},
+        {.a=32, .b=500, .type=1, .name=0, .nlen=4},
+        {.a=532, .b=500, .type=1, .name=4, .nlen=4}
+    };
+    romfs_img image = {.n=3, .e=entries, .names="bootmenu"};
+    g_nmnt = 1;
+    strcpy(g_mnt[0].name, "rom");
+    g_mnt[0].img = &image;
+    uint64_t boot = FH_OUT(IMG_HANDLE(0, 1));
+    assert(dm_fs_matches_romfs_entry(boot, "boot", 500));
+    assert(!dm_fs_matches_romfs_entry(boot, "menu", 500));
+    assert(!dm_fs_matches_romfs_entry(boot, "boot", 499));
+    assert(!dm_fs_matches_romfs_entry(FH_OUT(FD_HANDLE(3)), "boot", 500));
+    assert(!dm_fs_matches_romfs_entry(FH_OUT(IMG_HANDLE(0, 3)), "boot", 500));
+    assert(!dm_fs_matches_romfs_entry(FH_OUT(IMG_HANDLE(1, 1)), "boot", 500));
+    entries[1].flags = IMG_ENT_DAMAGED;
+    assert(!dm_fs_matches_romfs_entry(boot, "boot", 500));
+    g_mnt[0].img = NULL;
+    g_mnt[0].name[0] = 0;
+}
+
 int main(void) {
+    check_archive_identity();
     char file[] = "/tmp/fs-metal-io.XXXXXX";
     int fd = mkstemp(file);
     assert(fd >= 0 && write(fd, "hello", 5) == 5);

@@ -9,7 +9,7 @@
 typedef struct { uint32_t src, src_size, dst, dst_cap; } Job;
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 6 && argc != 10) { fprintf(stderr, "usage: %s shader input jobs expected status\n", argv[0]); return 2; }
+        if (argc != 6 && argc != 11) { fprintf(stderr, "usage: %s shader input jobs expected status [texture_offset romfs start offsets page_offset]\n", argv[0]); return 2; }
         NSError *error = nil;
         NSString *source = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:&error];
         NSData *input=[NSData dataWithContentsOfFile:@(argv[2])], *jobs=[NSData dataWithContentsOfFile:@(argv[3])];
@@ -30,7 +30,7 @@ int main(int argc, const char **argv) {
         id<MTLIOCommandBuffer> io=[ioqueue commandBuffer]; id<MTLSharedEvent> ready=[dev newSharedEvent];
         if(!file || !ioqueue || !io || !ready || !in) return 1;
         __block atomic_int failed; atomic_init(&failed,0);
-        if (argc == 10) {
+        if (argc == 11) {
             id<MTLIOFileHandle> game=[dev newIOFileHandleWithURL:[NSURL fileURLWithPath:@(argv[7])] error:&error];
             if (!game) return 1;
             NSUInteger start=(NSUInteger)strtoull(argv[8],NULL,10); const Job *j=jobs.bytes;
@@ -63,7 +63,7 @@ int main(int argc, const char **argv) {
                 fprintf(stderr,"case %u status %d expected %d or bytes differ\n",i,actual[i],want[i]); return 1;
             }
         }
-        if (argc == 10) {
+        if (argc == 11) {
             size_t texoff=(size_t)strtoull(argv[6],NULL,10), bytes=1048576;
             if (texoff % 256 || texoff > expect.length || bytes > expect.length-texoff) return 2;
             MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC3_RGBA width:1024 height:1024 mipmapped:NO];
@@ -77,7 +77,9 @@ int main(int argc, const char **argv) {
             if (!tex || !readback || !assembled || !gatherPso || !copy) return 1;
             // Exercise the same unaligned first/last-page GPU gather used by the game.
             uint32_t offset=(uint32_t)texoff, dest=0, remaining=(uint32_t)bytes;
-            uint32_t part=65536-64218, pieces=0;
+            unsigned long page_offset = strtoul(argv[10],NULL,10);
+            if (!page_offset || page_offset >= 65536) return 2;
+            uint32_t part=65536-(uint32_t)page_offset, pieces=0;
             while (remaining) {
                 uint32_t n=MIN(part,remaining); id<MTLComputeCommandEncoder> gather=[copy computeCommandEncoder]; if(!gather) return 1;
                 [gather setComputePipelineState:gatherPso]; [gather setBuffer:out offset:0 atIndex:0]; [gather setBuffer:assembled offset:0 atIndex:1];

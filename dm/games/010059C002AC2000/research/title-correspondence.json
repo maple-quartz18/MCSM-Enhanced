@@ -1,0 +1,93 @@
+{
+  "resource": "ui_boot_title.d3dtx",
+  "archive_offset_in_romfs": 110687,
+  "decoded_texture_offset": 11435658,
+  "linear_sha256": "b38c4ca7fcf6f067ff7c794677e0117c28ada6c2701f0ab65cf16d8afcabb4d7",
+  "compressed_chunks": [
+    {
+      "chunk": 174,
+      "offset": 1084678,
+      "length": 2524
+    },
+    {
+      "chunk": 175,
+      "offset": 1087202,
+      "length": 2267
+    },
+    {
+      "chunk": 176,
+      "offset": 1089469,
+      "length": 3635
+    },
+    {
+      "chunk": 177,
+      "offset": 1093104,
+      "length": 4600
+    },
+    {
+      "chunk": 178,
+      "offset": 1097704,
+      "length": 4483
+    },
+    {
+      "chunk": 179,
+      "offset": 1102187,
+      "length": 3183
+    },
+    {
+      "chunk": 180,
+      "offset": 1105370,
+      "length": 3755
+    },
+    {
+      "chunk": 181,
+      "offset": 1109125,
+      "length": 2435
+    },
+    {
+      "chunk": 182,
+      "offset": 1111560,
+      "length": 150
+    },
+    {
+      "chunk": 183,
+      "offset": 1111710,
+      "length": 2147
+    },
+    {
+      "chunk": 184,
+      "offset": 1113857,
+      "length": 3523
+    },
+    {
+      "chunk": 185,
+      "offset": 1117380,
+      "length": 4341
+    },
+    {
+      "chunk": 186,
+      "offset": 1121721,
+      "length": 4446
+    },
+    {
+      "chunk": 187,
+      "offset": 1126167,
+      "length": 3716
+    },
+    {
+      "chunk": 188,
+      "offset": 1129883,
+      "length": 3869
+    },
+    {
+      "chunk": 189,
+      "offset": 1133752,
+      "length": 1945
+    },
+    {
+      "chunk": 190,
+      "offset": 1135697,
+      "length": 15266
+    }
+  ]
+}

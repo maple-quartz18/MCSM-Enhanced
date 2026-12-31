@@ -48,8 +48,15 @@ if a.romfs:
             assert len(raw)==65536
             cases.append((data,raw,65536))
     header=(here.parent/'tex/mcsm_deflate_allowlist.h').read_text()
-    entries=re.findall(r'\{(\d+), \{([^}]+)\}, \{([^}]+)\}\}',header)
-    assert len(entries)==len(game_offsets)
+    table = re.findall(r'\{(\d+), \{([^}]+)\}, \{([^}]+)\}\}, // archive block (\d+)', header)
+    entries_by_chunk = {int(chunk): (index, length, src, dst)
+                        for index, (length, src, dst, chunk) in enumerate(table)}
+    assert len(entries_by_chunk) == len(table)
+    selected=[entries_by_chunk[c['chunk']] for c in evidence['compressed_chunks']]
+    first_page=selected[0][0]
+    entries=[row[1:] for row in selected]
+    assert [row[0] for row in selected]==list(range(first_page,first_page+len(selected)))
+    assert len(entries)==len(game_offsets)==17
     for (length,src_hash,dst_hash),(data,raw,_) in zip(entries,cases[game_start:]):
         parse=lambda value: bytes(int(x.strip(),16) for x in value.split(','))
         assert int(length)==len(data) and parse(src_hash)==hashlib.sha256(data).digest()
@@ -71,14 +78,22 @@ with tempfile.TemporaryDirectory(prefix='mcsm-gpu-deflate-') as tmp:
     env=dict(os.environ,MTL_DEBUG_LAYER='1')
     args=[str(binary),str(here.parent/'msl/mcsm_deflate.metal'),*(str(tmp/name) for name in ('input','jobs','expected','status'))]
     if texture_offset is not None:
-        args.extend([str(texture_offset), str(a.romfs), str(game_start), ','.join(map(str,game_offsets))])
+        args.extend([str(texture_offset), str(a.romfs), str(game_start), ','.join(map(str,game_offsets)), str(pixel_offset)])
     subprocess.run(args,check=True,env=env)
     if game_start is not None:
         pages=b''.join(raw for _,raw,_ in cases[game_start:]); texture=pages[pixel_offset:pixel_offset+1048576]
+        assert hashlib.sha256(texture).hexdigest() == evidence['linear_sha256']
         (tmp/'pages').write_bytes(pages); (tmp/'texture').write_bytes(texture)
+        chunks = evidence['compressed_chunks']
+        physical = [c['offset'] for c in chunks] + [chunks[-1]['offset'] + chunks[-1]['length']]
+        packed = b''.join(data for data, _, _ in cases[game_start:])
+        assert physical[-1] - physical[0] == len(packed)
+        (tmp/'batch').write_bytes(struct.pack('<18Q', *physical) + packed)
         lifetime=tmp/'lifetime'
         subprocess.run(['clang','-O1','-Wall','-Werror','-fobjc-arc','-DDM_MCSM_PAGE_CACHE_TEST',
                         '-I'+str(here.parent.parent/'host'),'-I'+str(here.parent/'nvn/include'),
                         str(here/'t_mcsm_page_lifetime.m'),str(here.parent/'tex/mcsm_gpu_deflate.m'),
                         str(here.parent/'tex/mcsm_tinfl115.c'),'-framework','Foundation','-framework','Metal','-lz','-o',str(lifetime)],check=True)
-        subprocess.run([str(lifetime),str(here.parent/'msl/mcsm_deflate.metal'),str(tmp/'pages'),str(tmp/'texture')],check=True,env=env)
+        subprocess.run([str(lifetime), str(here.parent/'msl/mcsm_deflate.metal'),
+                        str(tmp/'pages'), str(tmp/'texture'), str(first_page),
+                        str(tmp/'batch'), str(chunks[0]['chunk']), str(pixel_offset)], check=True, env=env)

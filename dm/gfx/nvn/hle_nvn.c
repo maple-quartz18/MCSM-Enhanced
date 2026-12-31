@@ -13,6 +13,7 @@
 #include "nvn_count.h"
 #include "nvn_tex.h"
 #include "../tex/nvn_deswizzle.h"
+#include "../tex/mcsm_direct_layout.h"
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
 #include "nvn_fstep.h"
@@ -6778,6 +6779,9 @@ static void region_image(const tex_t *t, unsigned layer0, const NVNcopyRegion *r
     if (t->d.target == NVN_TEXTURE_TARGET_3D) { *layer = 0; *slice = (unsigned)(r->zoffset + z); }
     else { *layer = layer0 + (unsigned)(r->zoffset + z); *slice = 0; }
 }
+static void release_mcsm_payload(dm_mcsm_payload *payload) {
+    if (payload->buffer) CFRelease(payload->buffer);
+}
 static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
     if (!t->mem) { LOG("[RED] WriteTexels: texture has no storage"); return; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -6825,6 +6829,14 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         return;
     }
     int whole_l0 = !level && !layer0 && !r->zoffset && !r->xoffset && !r->yoffset && (uint32_t)r->width == t->d.width && (uint32_t)r->height == t->d.height;
+    // A texture job can deliver a verified Metal buffer in place of the
+    // lock's pixels. Keep the pool current for aliases and later re-uploads.
+    dm_mcsm_payload payload __attribute__((cleanup(release_mcsm_payload))) = {0};
+    if (whole_l0 && nz == 1 && t->d.format == NVN_FORMAT_RGBA_DXT5 &&
+        lw == 1024 && lh == 1024 && (!row || row == 4096)) {
+        payload = dm_mcsm_transfer_take(t, t->serial, src);
+        if (payload.buffer) src = payload.linear;
+    }
     if (!whole_l0 && mtl_tex_movie_active(t)) {   // preserve untouched decoded movie pixels before guest storage takes over
         size_t l0_row = (size_t)t->d.width * (size_t)bpb;
         uint8_t *tmp = malloc(l0_row * (size_t)t->d.height);
@@ -6845,7 +6857,13 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
         }
         int ok = 1;
         for (int z = 0; z < nz && ok; z++) { unsigned layer, slice; region_image(t, layer0, r, z, &layer, &slice); ok = !write_region_bl(t, level, layer, slice, r, src + (size_t)z * img0, row0, bw, bh, bpb); }
-        if (ok) { mtl_tex_storage_cpu_written(t); mtl_tex_cpu_written(t); if (whole_l0 && nz == 1 && bw == 4 && bh == 4 && bpb == 16) mtl_tex_capture_bc3_write(t, src, row0); return; }
+        if (ok) {
+            mtl_tex_storage_cpu_written(t);
+            mtl_tex_cpu_written(t);
+            if (whole_l0 && nz == 1 && bw == 4 && bh == 4 && bpb == 16)
+                mtl_tex_capture_bc3_write(t, src, row0, payload.buffer, payload.offset);
+            return;
+        }
     }
     size_t lp = (size_t)((lw + bw - 1) / bw) * bpb, lr = (lh + bh - 1) / bh;
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (size_t)(r->height + bh - 1) / bh;

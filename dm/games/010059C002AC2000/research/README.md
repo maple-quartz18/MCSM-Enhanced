@@ -9,7 +9,7 @@ These files preserve the local investigation for game build
   [GPU DEFLATE notes](../../../gfx/tex/DEFLATE_GPU.md) for the current design.
   The individual capture logs, raw readbacks and helper files named in the
   report were cleaned up and are not included here.
-- `texture25-correspondence.json` records metadata for the verified texture and
+- `texture25-correspondence.json` and `title-correspondence.json` record the day sky and title texture ranges. Each
   can be supplied as `EVIDENCE` to the local ROMFS integration test described
   in the GPU DEFLATE notes. Game data must be supplied separately.
 - `resource-catalog.sqlite` is a historical metadata-only snapshot: it contains
