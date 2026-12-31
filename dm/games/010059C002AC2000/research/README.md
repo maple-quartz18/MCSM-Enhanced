@@ -20,3 +20,17 @@ These files preserve the local investigation for game build
 
 These artifacts document bounded observations, not a complete playthrough,
 performance comparison, or proof of general resource-manager takeover.
+
+## External research tools
+
+The following independently maintained projects provide reference material for
+Telltale archive and resource formats. They are research references, not the
+source code of Minecraft: Story Mode; behavior and layouts must be verified
+against the actual game build.
+
+- [TelltaleToolLib](https://github.com/LucasSaragosa/TelltaleToolLib) — library
+  and format definitions for Telltale resources.
+- [Telltale-Editor](https://github.com/LucasSaragosa/Telltale-Editor) — editor
+  and reference implementation for Telltale resources and data streams.
+- [TelltaleInspector](https://github.com/LucasSaragosa/TelltaleInspector) —
+  inspection tools for Telltale game data.
