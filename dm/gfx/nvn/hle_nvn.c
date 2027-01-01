@@ -6862,9 +6862,10 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
             for (unsigned i = 0; i < sizeof hash; i++) snprintf(hex + 2*i, 3, "%02x", hash[i]);
             module_t *module = caller ? module_of(caller) : NULL;
             uint64_t site = module ? (uintptr_t)caller - (uintptr_t)module->base : 0;
-            LOG("MCSM subresource: serial=%llu fmt=%#x levels=%u mip=%u layer=%u %ux%u bytes=%zu sha256=%s src=%p call=%s+%#llx",
+            LOG("MCSM subresource: serial=%llu fmt=%#x levels=%u mip=%u layer=%u %ux%u bytes=%zu sha256=%s src=%p call=%s+%#llx ns=%llu",
                 (unsigned long long)t->serial, t->d.format, levels, level, layer0 + r->zoffset,
-                lw, lh, tight * rows, hex, src, module ? module->name : "host", (unsigned long long)site);
+                lw, lh, tight * rows, hex, src, module ? module->name : "host", (unsigned long long)site,
+                (unsigned long long)(now_ns() - g_t0_ns));
         }
     }
 skip_subresource_trace:

@@ -1,0 +1,26 @@
+[
+  {
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 176,
+    "height": 36,
+    "sha256": "feaa87b3e4fcfdbd8cca567c9259412110502882eafcc7730bcf2d6e1ad97aa2",
+    "logical_offset": 178956063,
+    "name": "obj_bushSmallJungleFortressNightA_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2"
+  },
+  {
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 212,
+    "height": 36,
+    "sha256": "b7043a0d88d2f26d61a3d29679184febaa2094cc1e13114fba728dfe8b5b6a7c",
+    "logical_offset": 178985117,
+    "name": "obj_bushSmallJungleFortressNightB_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2"
+  }
+]

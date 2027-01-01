@@ -114,7 +114,20 @@ int dm_mcsm_deflate_prepare(void) {
     return gpu_queue != nil;
 }
 void dm_mcsm_deflate_set_original(void *p) { guest_page=(guest_page_fn)p; }
-static id<MTLBuffer> gpu_decode(const uint8_t *src, uint32_t src_len, uint32_t out_len) {
+static uint64_t command_gpu_ns(id<MTLCommandBuffer> command) {
+    double duration = command.GPUEndTime - command.GPUStartTime;
+    return command.GPUStartTime > 0 && duration > 0 ? (uint64_t)(duration * 1e9) : 0;
+}
+
+static BOOL decode4_run(id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> status,
+                         const struct McsmGpuJob *jobs, uint32_t count, uint64_t *gpu_ns);
+
+static BOOL decode4_selected(void) {
+    const char *backend = getenv("DM_MCSM_DEFLATE_BACKEND");
+    return backend && !strcmp(backend, "metal4");
+}
+
+static id<MTLBuffer> gpu_decode(const uint8_t *src, uint32_t src_len, uint32_t out_len, uint64_t *gpu_ns) {
     @autoreleasepool {
         if (getenv("DM_MCSM_GPU_INFLATE_TEST_FAIL")) return nil;
         struct McsmGpuJob job={0,src_len,0,out_len}; uint32_t count=1;
@@ -122,15 +135,22 @@ static id<MTLBuffer> gpu_decode(const uint8_t *src, uint32_t src_len, uint32_t o
         // do not issue another filesystem or Metal I/O request.
         id<MTLBuffer> in=[gpu_device newBufferWithBytes:src length:src_len options:MTLResourceStorageModeShared];
         id<MTLBuffer> out=[gpu_device newBufferWithLength:out_len options:MTLResourceStorageModeShared];
-        id<MTLBuffer> jobs=[gpu_device newBufferWithBytes:&job length:sizeof job options:MTLResourceStorageModeShared];
         id<MTLBuffer> status=[gpu_device newBufferWithLength:sizeof(int32_t) options:MTLResourceStorageModeShared];
+        if (!in || !out || !status) return nil;
+        *(int32_t *)status.contents = -1;
+        if (decode4_selected()) {
+            if (!decode4_run(in, out, status, &job, count, gpu_ns) ||
+                *(int32_t *)status.contents != (int32_t)out_len) return nil;
+            return out;
+        }
+        id<MTLBuffer> jobs=[gpu_device newBufferWithBytes:&job length:sizeof job options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb=[gpu_queue commandBuffer]; id<MTLComputeCommandEncoder> enc=[cb computeCommandEncoder];
-        if (!in || !out || !jobs || !status || !enc) return nil;
-        *(int32_t *)status.contents=-1;
+        if (!jobs || !enc) return nil;
         [enc setComputePipelineState:gpu_pipeline]; [enc setBuffer:in offset:0 atIndex:0]; [enc setBuffer:out offset:0 atIndex:1];
         [enc setBuffer:jobs offset:0 atIndex:2]; [enc setBuffer:status offset:0 atIndex:3]; [enc setBytes:&count length:sizeof count atIndex:4];
         [enc dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [enc endEncoding]; [cb commit]; dm_thread_native_wait(1); [cb waitUntilCompleted]; dm_thread_native_wait(0);
+        if (gpu_ns) *gpu_ns = command_gpu_ns(cb);
         if (cb.status!=MTLCommandBufferStatusCompleted || *(int32_t *)status.contents!=(int32_t)out_len) return nil;
         return out;
     }
@@ -267,23 +287,30 @@ static id<MTLBuffer> decode_texture_batch(const mcsm_transfer *request, const ui
                                               options:MTLResourceStorageModeShared];
     if (!input || !output || !status) return nil;
     memset(status.contents, 0xff, status.length);
-    id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    if (!encoder) return nil;
     const uint32_t count = layout->pages;
-    [encoder setComputePipelineState:gpu_pipeline];
-    [encoder setBuffer:input offset:0 atIndex:0];
-    [encoder setBuffer:output offset:0 atIndex:1];
-    [encoder setBytes:jobs length:sizeof jobs atIndex:2];
-    [encoder setBuffer:status offset:0 atIndex:3];
-    [encoder setBytes:&count length:sizeof count atIndex:4];
-    [encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
-    [encoder endEncoding];
-    [command commit];
-    dm_thread_native_wait(1);
-    [command waitUntilCompleted];
-    dm_thread_native_wait(0);
-    if (command.status != MTLCommandBufferStatusCompleted || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL")) return nil;
+    if (decode4_selected()) {
+        if (!decode4_run(input, output, status, jobs, count, NULL)) return nil;
+        const char *timing = getenv("DM_MCSM_TEXTURE_TIMING");
+        if (timing && !strcmp(timing, "1")) LOG("MCSM Metal 4 DEFLATE batch: pages=%u", count);
+    } else {
+        id<MTLCommandBuffer> command = [gpu_queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        if (!encoder) return nil;
+        [encoder setComputePipelineState:gpu_pipeline];
+        [encoder setBuffer:input offset:0 atIndex:0];
+        [encoder setBuffer:output offset:0 atIndex:1];
+        [encoder setBytes:jobs length:sizeof jobs atIndex:2];
+        [encoder setBuffer:status offset:0 atIndex:3];
+        [encoder setBytes:&count length:sizeof count atIndex:4];
+        [encoder dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+        [command commit];
+        dm_thread_native_wait(1);
+        [command waitUntilCompleted];
+        dm_thread_native_wait(0);
+        if (command.status != MTLCommandBufferStatusCompleted) return nil;
+    }
+    if (getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL")) return nil;
     const uint8_t *bytes = output.contents;
     for (unsigned i = 0; i < count; ++i) {
         if (((const int32_t *)status.contents)[i] != MCSM_PAGE_BYTES) return nil;
@@ -539,36 +566,76 @@ void *dm_mcsm_chapter_mips(const uint8_t *const pixels[MCSM_CHAPTER_MIPS]) {
 // Return a GPU-generated staging buffer by gathering the SAME decoded page
 // buffers that supplied the guest. Verified archive chunk IDs and every byte
 // must match the snapshot, so stale buffers or missing pages fail shut.
-void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t len) {
-    const char *enabled=getenv("DM_MCSM_DIRECT_GPU");
-    if ((enabled && !strcmp(enabled,"0")) || getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") || !guest || !expected || (!len || len>MCSM_TEXTURE_BYTES) ||
-        (uintptr_t)guest>UINTPTR_MAX-len || !dm_mcsm_deflate_prepare() || !gpu_gather) return NULL;
-    unsigned char hash[32]; CC_SHA256(expected,(CC_LONG)len,hash);
-    unsigned layout = find_texture_layout(hash);
-    if (layout == sizeof texture_layouts / sizeof texture_layouts[0] || texture_layouts[layout].bytes != len) return NULL;
+const char *dm_mcsm_gather_disabled_reason(void) {
+    const char *enabled = getenv("DM_MCSM_DIRECT_GPU");
+    if (enabled && !strcmp(enabled, "0")) return "disabled";
+    return getenv("DM_MCSM_DIRECT_GPU_TEST_FAIL") ? "forced_failure" : NULL;
+}
+
+static int single_bc1_layout(unsigned i, unsigned width, unsigned height) {
+    return texture_layouts[i].format == 0x42 && texture_layouts[i].levels == 1 &&
+           !texture_layouts[i].mip && !texture_layouts[i].layer &&
+           texture_layouts[i].width == width && texture_layouts[i].height == height;
+}
+
+int dm_mcsm_single_bc1_candidate(unsigned width, unsigned height) {
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i)
+        if (single_bc1_layout(i, width, height)) return 1;
+    return 0;
+}
+
+typedef struct { uint32_t src, dst, len; } mcsm_gather_part;
+
+static NSArray<id<MTLBuffer>> *gather_collect(unsigned layout, const uint8_t *expected, size_t len,
+                                               mcsm_gather_part parts[MCSM_PAGE_CACHE],
+                                               dm_mcsm_texture_timing *timing) {
+    if (timing) {
+        timing->result = "gather_unavailable";
+        timing->pages_needed = texture_layouts[layout].pages;
+    }
+    if (!dm_mcsm_deflate_prepare() || !gpu_gather) return nil;
     unsigned first_page = texture_layouts[layout].first_page;
-    @autoreleasepool {
-        NSMutableArray<id<MTLBuffer>> *buffers=[NSMutableArray array];
-        struct {uint32_t src,dst,len;} parts[MCSM_PAGE_CACHE]; unsigned count=0; size_t pos=0;
-        pthread_mutex_lock(&page_lock);
-        // The game's first and last archive pages are decoded into temporary
-        // pages before the resource copy. Map by verified archive chunk and
-        // compare every selected byte to the game's linear texture snapshot.
-        while (pos<len && count<texture_layouts[layout].pages) {
-            unsigned chunk=first_page+count; size_t off=count==0 ? texture_layouts[layout].first_offset : 0;
-            size_t n=MIN(len-pos,(size_t)MCSM_PAGE_BYTES-off); int best=-1;
-            for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
-                mcsm_gpu_page *p=&page_cache[i]; if(!p->buffer || p->chunk!=chunk) continue;
-                id<MTLBuffer> b=(__bridge id<MTLBuffer>)p->buffer;
-                if(!memcmp((const uint8_t *)b.contents+off,expected+pos,n)) {best=(int)i; break;}
-            }
-            if(best<0) break;
-            [buffers addObject:(__bridge id<MTLBuffer>)page_cache[best].buffer];
-            parts[count++]=(typeof(parts[0])){(uint32_t)off,(uint32_t)pos,(uint32_t)n};
-            pos+=n;
+    NSMutableArray<id<MTLBuffer>> *buffers = [NSMutableArray array];
+    unsigned count = 0;
+    size_t pos = 0;
+    uint64_t started = timing ? now_ns() : 0;
+    int mismatched = 0;
+    pthread_mutex_lock(&page_lock);
+    // The game's first and last archive pages are decoded into temporary
+    // pages before the resource copy. Map by verified archive chunk and
+    // compare every selected byte to the game's linear texture snapshot.
+    while (pos<len && count<texture_layouts[layout].pages) {
+        unsigned chunk=first_page+count; size_t off=count==0 ? texture_layouts[layout].first_offset : 0;
+        size_t n=MIN(len-pos,(size_t)MCSM_PAGE_BYTES-off); int best=-1;
+        for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
+            mcsm_gpu_page *p=&page_cache[i]; if(!p->buffer || p->chunk != chunk) continue;
+            id<MTLBuffer> b=(__bridge id<MTLBuffer>)p->buffer;
+            if(!memcmp((const uint8_t *)b.contents+off,expected+pos,n)) {best=(int)i; break;}
+            mismatched = 1;
         }
-        pthread_mutex_unlock(&page_lock);
-        if(pos!=len) { LOG("MCSM shared GPU pages: unavailable coverage %zu/%zu; CPU staging",pos,len); return NULL; }
+        if(best<0) break;
+        [buffers addObject:(__bridge id<MTLBuffer>)page_cache[best].buffer];
+        parts[count++]=(mcsm_gather_part){(uint32_t)off,(uint32_t)pos,(uint32_t)n};
+        pos+=n;
+    }
+    pthread_mutex_unlock(&page_lock);
+    if (timing) {
+        timing->cache_ns = now_ns() - started;
+        timing->pages_reused = count;
+        timing->result = mismatched ? "cache_bytes_mismatch" : "cache_miss";
+    }
+    if(pos!=len) { LOG("MCSM shared GPU pages: unavailable coverage %zu/%zu; CPU staging",pos,len); return nil; }
+    return buffers;
+}
+
+static void *gather_submit_layout(unsigned layout, const uint8_t *expected, size_t len,
+                                  dm_mcsm_texture_timing *timing) {
+    @autoreleasepool {
+        mcsm_gather_part parts[MCSM_PAGE_CACHE];
+        NSArray<id<MTLBuffer>> *buffers = gather_collect(layout, expected, len, parts, timing);
+        if (!buffers) return NULL;
+        unsigned count = (unsigned)buffers.count;
+        uint64_t started = 0;
 #if defined(DM_MCSM_PAGE_CACHE_TEST)
         // Deterministically simulate cache invalidation after the gather takes
         // strong references but before its command buffer is submitted.
@@ -577,6 +644,10 @@ void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t 
             dispatch_semaphore_wait(test_gather_continue,DISPATCH_TIME_FOREVER);
         }
 #endif
+        if (timing) {
+            started = now_ns();
+            timing->result = "gather_encode_failed";
+        }
         id<MTLBuffer> result=[gpu_device newBufferWithLength:len options:MTLResourceStorageModeShared];
         id<MTLCommandBuffer> cb=[gpu_queue commandBuffer]; if(!result || !cb) return NULL;
         id<MTLComputeCommandEncoder> gather=[cb computeCommandEncoder];
@@ -592,44 +663,275 @@ void *dm_mcsm_gather_submit(const uint8_t *guest,const uint8_t *expected,size_t 
             [gather dispatchThreads:MTLSizeMake(bytes,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
         }
         [gather endEncoding];
-        if (dispatch_semaphore_wait(gather_slots, DISPATCH_TIME_NOW)) return NULL;
+        if (dispatch_semaphore_wait(gather_slots, DISPATCH_TIME_NOW)) {
+            if (timing) {
+                timing->encode_ns = now_ns() - started;
+                timing->result = "gather_queue_busy";
+            }
+            return NULL;
+        }
         [cb addCompletedHandler:^(id<MTLCommandBuffer> finished) {
             (void)finished;
             dispatch_semaphore_signal(gather_slots);
         }];
         [cb commit];
+        if (timing) timing->encode_ns = now_ns() - started;
         return (void *)CFBridgingRetain(@[cb,result,buffers,@(layout)]);
     }
+}
+
+void *dm_mcsm_gather_submit(const uint8_t *guest, const uint8_t *expected, size_t len) {
+    if (dm_mcsm_gather_disabled_reason() || !guest || !expected || !len || len > MCSM_TEXTURE_BYTES ||
+        (uintptr_t)guest > UINTPTR_MAX - len) return NULL;
+    unsigned char hash[32];
+    CC_SHA256(expected, (CC_LONG)len, hash);
+    unsigned layout = find_texture_layout(hash);
+    if (layout == sizeof texture_layouts / sizeof texture_layouts[0] ||
+        texture_layouts[layout].bytes != len) return NULL;
+    return gather_submit_layout(layout, expected, len, NULL);
+}
+
+static void *gather_finish(id<MTLBuffer> result, NSArray<id<MTLBuffer>> *buffers,
+                           unsigned layout, const uint8_t *expected, size_t len) {
+    if (!expected || len != result.length || memcmp(result.contents, expected, len)) return NULL;
+    // Retire only the selected entries. A concurrent reload may have
+    // published newer buffers for the same manifest pages.
+    unsigned first_page = texture_layouts[layout].first_page;
+    unsigned count = (unsigned)buffers.count;
+    pthread_mutex_lock(&page_lock);
+    for (unsigned k = 0; k < count; ++k) for (unsigned i = 0; i < MCSM_PAGE_CACHE; ++i) {
+        if (page_cache[i].buffer == (__bridge void *)buffers[k] && page_cache[i].chunk == first_page+k) {
+            CFRelease(page_cache[i].buffer); page_cache[i] = (mcsm_gpu_page){0}; break;
+        }
+    }
+    pthread_mutex_unlock(&page_lock);
+    LOG("MCSM shared GPU pages: reused %u decoded buffers, no extra archive read or inflate (%s)",count,texture_layouts[layout].name);
+    return (void *)CFBridgingRetain(result);
 }
 
 // Consumes the ticket. An unfinished or failed gather leaves the original
 // snapshot available for CPU staging without blocking the submission thread.
 void *dm_mcsm_gather_take(void *ticket,const uint8_t *expected,size_t len) {
-    if(!ticket) return NULL;
+    if (!ticket) return NULL;
     @autoreleasepool {
-        NSArray *work=CFBridgingRelease(ticket);
-        id<MTLCommandBuffer> cb=work[0];
-        id<MTLBuffer> result=work[1];
-        NSArray<id<MTLBuffer>> *buffers=work[2];
-        unsigned layout=[work[3] unsignedIntValue];
-        unsigned first_page=texture_layouts[layout].first_page;
-        unsigned count=(unsigned)buffers.count;
-        if(cb.status!=MTLCommandBufferStatusCompleted || !expected || len!=result.length ||
-           memcmp(result.contents,expected,len)) return NULL;
-        // The completed gather no longer needs the cached pages. Retire only
-        // entries still pointing at the selected buffers; a concurrent reload
-        // may already have published a newer buffer for the same chunk.
-        pthread_mutex_lock(&page_lock);
-        for(unsigned k=0;k<count;k++) for(unsigned i=0;i<MCSM_PAGE_CACHE;i++) {
-            if(page_cache[i].buffer==(__bridge void *)buffers[k] && page_cache[i].chunk==first_page+k) {
-                CFRelease(page_cache[i].buffer); page_cache[i]=(mcsm_gpu_page){0}; break;
-            }
-        }
-        pthread_mutex_unlock(&page_lock);
-        LOG("MCSM shared GPU pages: reused %u decoded buffers, no extra archive read or inflate (%s)",count,texture_layouts[layout].name);
-        return (void *)CFBridgingRetain(result);
+        NSArray *work = CFBridgingRelease(ticket);
+        id<MTLCommandBuffer> cb = work[0];
+        if (cb.status != MTLCommandBufferStatusCompleted) return NULL;
+        return gather_finish(work[1], work[2], [work[3] unsignedIntValue], expected, len);
     }
 }
+
+// Bounded Metal 4 slots reserve gather capacity separately from DEFLATE. Plain C
+// dispatch records carry GPU addresses and grid dimensions to the encoder.
+enum { MCSM_M4_PARAM_STRIDE = 256, MCSM_M4_GATHER_SLOT = 0, MCSM_M4_SLOTS = 4 };
+typedef struct {
+    MTLGPUAddress addresses[5];
+    unsigned threads, group;
+} mcsm_m4_dispatch;
+static pthread_mutex_t m4_locks[MCSM_M4_SLOTS] = {
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
+};
+static id<MTL4CommandQueue> m4_queue;
+static id<MTL4CommandAllocator> m4_allocator[MCSM_M4_SLOTS];
+static id<MTL4CommandBuffer> m4_cb[MCSM_M4_SLOTS];
+static id<MTL4ArgumentTable> m4_args[MCSM_M4_SLOTS];
+static id<MTLBuffer> m4_parameters[MCSM_M4_SLOTS];
+
+static BOOL m4_prepare(unsigned slot) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        MTL4CommandQueueDescriptor *queue_desc = [MTL4CommandQueueDescriptor new];
+        queue_desc.label = @"MCSM resource compute";
+        m4_queue = [gpu_device newMTL4CommandQueueWithDescriptor:queue_desc error:nil];
+        MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
+        desc.maxBufferBindCount = 5;
+        for (unsigned i = 0; i < MCSM_M4_SLOTS; ++i) {
+            m4_allocator[i] = [gpu_device newCommandAllocator];
+            m4_cb[i] = [gpu_device newCommandBuffer];
+            m4_args[i] = [gpu_device newArgumentTableWithDescriptor:desc error:nil];
+            size_t parameter_bytes = (i == MCSM_M4_GATHER_SLOT ? MCSM_PAGE_CACHE*3 : 3)*MCSM_M4_PARAM_STRIDE;
+            m4_parameters[i] = [gpu_device newBufferWithLength:parameter_bytes options:MTLResourceStorageModeShared];
+        }
+    });
+    return m4_queue && m4_allocator[slot] && m4_cb[slot] && m4_args[slot] && m4_parameters[slot];
+}
+
+// Each slot owns its allocator, argument table, and parameter buffer through
+// completion. Keep every Metal allocation live until commit feedback.
+static BOOL m4_dispatch_sync(unsigned slot, id<MTLComputePipelineState> pipeline, const mcsm_m4_dispatch *dispatches,
+                             unsigned count, NSArray<id<MTLBuffer>> *resources,
+                             dm_mcsm_texture_timing *timing, uint64_t *gpu_time_ns) {
+    uint64_t started = timing ? now_ns() : 0;
+    __attribute__((objc_precise_lifetime)) NSArray<id<MTLBuffer>> *retained = resources;
+    MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+    desc.initialCapacity = retained.count;
+    __attribute__((objc_precise_lifetime)) id<MTLResidencySet> residency =
+        [gpu_device newResidencySetWithDescriptor:desc error:nil];
+    if (!residency) return NO;
+    for (id<MTLBuffer> resource in retained) [residency addAllocation:resource];
+    [residency commit];
+
+    [m4_allocator[slot] reset];
+    [m4_cb[slot] beginCommandBufferWithAllocator:m4_allocator[slot]];
+    [m4_cb[slot] useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> encoder = [m4_cb[slot] computeCommandEncoder];
+    if (!encoder) {
+        [m4_cb[slot] endCommandBuffer];
+        return NO;
+    }
+    [encoder setComputePipelineState:pipeline];
+    [encoder setArgumentTable:m4_args[slot]];
+    for (unsigned i = 0; i < count; ++i) {
+        const mcsm_m4_dispatch *job = &dispatches[i];
+        for (unsigned j = 0; j < 5; ++j) [m4_args[slot] setAddress:job->addresses[j] atIndex:j];
+        [encoder dispatchThreads:MTLSizeMake(job->threads,1,1) threadsPerThreadgroup:MTLSizeMake(job->group,1,1)];
+    }
+    [encoder endEncoding];
+    [m4_cb[slot] endCommandBuffer];
+    dispatch_semaphore_t completed = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    __block uint64_t gpu_ns = 0;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        ok = feedback.error == nil;
+        double duration = feedback.GPUEndTime - feedback.GPUStartTime;
+        if (feedback.GPUStartTime > 0 && duration > 0) gpu_ns = (uint64_t)(duration * 1e9);
+        dispatch_semaphore_signal(completed);
+    }];
+    id<MTL4CommandBuffer> command = m4_cb[slot];
+    [m4_queue commit:&command count:1 options:options];
+    if (timing) { timing->encode_ns = now_ns() - started; started = now_ns(); }
+    dm_thread_native_wait(1);
+    dispatch_semaphore_wait(completed, DISPATCH_TIME_FOREVER);
+    dm_thread_native_wait(0);
+    if (timing) {
+        timing->wait_ns = now_ns() - started;
+        timing->gather_gpu_ns = gpu_ns;
+        timing->result = ok ? "gather_bytes_mismatch" : "gather_gpu_failed";
+    }
+    if (gpu_time_ns) *gpu_time_ns = gpu_ns;
+    return ok;
+}
+
+static BOOL decode4_run(id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> status,
+                         const struct McsmGpuJob *jobs, uint32_t count, uint64_t *gpu_ns) {
+    if (!count || count > MCSM_TEXTURE_PAGES) return NO;
+    unsigned slot = MCSM_M4_GATHER_SLOT + 1;
+    while (slot < MCSM_M4_SLOTS && pthread_mutex_trylock(&m4_locks[slot])) ++slot;
+    if (slot == MCSM_M4_SLOTS) return NO;
+    BOOL ok = NO;
+    if (m4_prepare(slot)) {
+        _Static_assert(MCSM_TEXTURE_PAGES * sizeof(struct McsmGpuJob) <= MCSM_M4_PARAM_STRIDE * 2,
+                       "DEFLATE jobs must fit before the count argument");
+        size_t count_offset = MCSM_M4_PARAM_STRIDE * 2;
+        memcpy(m4_parameters[slot].contents, jobs, count * sizeof *jobs);
+        memcpy((uint8_t *)m4_parameters[slot].contents + count_offset, &count, sizeof count);
+        const mcsm_m4_dispatch dispatch = {
+            {input.gpuAddress, output.gpuAddress, m4_parameters[slot].gpuAddress, status.gpuAddress,
+             m4_parameters[slot].gpuAddress + count_offset}, count, 1,
+        };
+        ok = m4_dispatch_sync(slot, gpu_pipeline, &dispatch, 1, @[input, output, status, m4_parameters[slot]], NULL, gpu_ns);
+    }
+    pthread_mutex_unlock(&m4_locks[slot]);
+    return ok;
+}
+
+static void *gather4_run(unsigned layout, const uint8_t *expected, size_t len, dm_mcsm_texture_timing *timing) {
+    @autoreleasepool {
+        mcsm_gather_part parts[MCSM_PAGE_CACHE];
+        NSArray<id<MTLBuffer>> *buffers = gather_collect(layout, expected, len, parts, timing);
+        if (!buffers) return NULL;
+        const unsigned slot = MCSM_M4_GATHER_SLOT;
+        if (timing) timing->result = "gather_queue_busy";
+        if (pthread_mutex_trylock(&m4_locks[slot])) return NULL;
+        if (timing) timing->result = "gather_unavailable";
+        if (!m4_prepare(slot)) { pthread_mutex_unlock(&m4_locks[slot]); return NULL; }
+
+        if (timing) timing->result = "gather_encode_failed";
+        id<MTLBuffer> result = [gpu_device newBufferWithLength:len options:MTLResourceStorageModeShared];
+        if (!result) { pthread_mutex_unlock(&m4_locks[slot]); return NULL; }
+        uint8_t *parameters = m4_parameters[slot].contents;
+        mcsm_m4_dispatch dispatches[MCSM_PAGE_CACHE];
+        for (unsigned k = 0; k < buffers.count; ++k) {
+            const uint32_t values[] = {parts[k].src, parts[k].len, parts[k].dst};
+            mcsm_m4_dispatch *job = &dispatches[k];
+            *job = (mcsm_m4_dispatch){{buffers[k].gpuAddress, result.gpuAddress}, parts[k].len, 256};
+            for (unsigned j = 0; j < 3; ++j) {
+                size_t offset = (k*3 + j)*MCSM_M4_PARAM_STRIDE;
+                memcpy(parameters + offset, &values[j], sizeof values[j]);
+                job->addresses[2+j] = m4_parameters[slot].gpuAddress + offset;
+            }
+        }
+        BOOL ok = m4_dispatch_sync(slot, gpu_gather, dispatches, (unsigned)buffers.count,
+                                   [buffers arrayByAddingObjectsFromArray:@[result,m4_parameters[slot]]], timing, NULL);
+        pthread_mutex_unlock(&m4_locks[slot]);
+        if (!ok) return NULL;
+        uint64_t started = timing ? now_ns() : 0;
+        void *output = gather_finish(result, buffers, layout, expected, len);
+        if (timing) {
+            timing->verify_ns = now_ns() - started;
+            if (output) timing->result = "gpu_staging";
+        }
+        if (output && getenv("DM_MCSM_TEXTURE_TIMING"))
+            LOG("MCSM Metal 4 gather: %s pages=%lu bytes=%zu", texture_layouts[layout].name,
+                (unsigned long)buffers.count, len);
+        return output;
+    }
+}
+
+void *dm_mcsm_single_bc1_gather_timed(const uint8_t *expected, size_t len, unsigned width, unsigned height,
+                                     dm_mcsm_texture_timing *timing) {
+    const char *disabled = dm_mcsm_gather_disabled_reason();
+    if (timing) timing->result = disabled ? disabled : "invalid_snapshot";
+    if (!expected || !len || len > MCSM_TEXTURE_BYTES || disabled) return NULL;
+    uint64_t started = timing ? now_ns() : 0;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(expected, (CC_LONG)len, digest);
+    for (unsigned i = 0; i < sizeof texture_layouts / sizeof texture_layouts[0]; ++i) {
+        if (!single_bc1_layout(i, width, height) || texture_layouts[i].bytes != len ||
+            memcmp(digest, texture_layouts[i].digest, sizeof digest)) continue;
+        if (timing) timing->match_ns = now_ns() - started;
+        const char *backend = getenv("DM_MCSM_GATHER_BACKEND");
+        if (backend && !strcmp(backend, "metal4")) {
+            if (timing) timing->backend = "metal4";
+            return gather4_run(i, expected, len, timing);
+        }
+        if (timing) timing->backend = "classic";
+        @autoreleasepool {
+            void *ticket = gather_submit_layout(i, expected, len, timing);
+            if (!ticket) return NULL;
+            NSArray *work = (__bridge NSArray *)ticket;
+            id<MTLCommandBuffer> cb = work[0];
+            if (timing) started = now_ns();
+            dm_thread_native_wait(1);
+            [cb waitUntilCompleted];
+            dm_thread_native_wait(0);
+            if (timing) {
+                timing->wait_ns = now_ns() - started;
+                timing->gather_gpu_ns = command_gpu_ns(cb);
+                started = now_ns();
+                timing->result = cb.status == MTLCommandBufferStatusCompleted ? "gather_bytes_mismatch" : "gather_gpu_failed";
+            }
+            void *result = dm_mcsm_gather_take(ticket, expected, len);
+            if (timing) {
+                timing->verify_ns = now_ns() - started;
+                if (result) timing->result = "gpu_staging";
+            }
+            return result;
+        }
+    }
+    if (timing) {
+        timing->match_ns = now_ns() - started;
+        timing->result = "manifest_mismatch";
+    }
+    return NULL;
+}
+
+void *dm_mcsm_single_bc1_gather(const uint8_t *expected, size_t len, unsigned width, unsigned height) {
+    return dm_mcsm_single_bc1_gather_timed(expected, len, width, height, NULL);
+}
+
 #if defined(DM_MCSM_PAGE_CACHE_TEST)
 void *dm_mcsm_direct_texture(const uint8_t *guest,const uint8_t *expected,size_t len) {
     void *ticket=dm_mcsm_gather_submit(guest,expected,len);
@@ -685,15 +987,30 @@ int dm_mcsm_deflate_page(uint8_t *dst, const uint32_t *out_size, const uint8_t *
         return 0;
     }
 #endif
-    id<MTLBuffer> gpu=gpu_decode(src,src_len,*out_size);
+    const char *timing_flag = known ? getenv("DM_MCSM_TEXTURE_TIMING") : NULL;
+    int timed = timing_flag && !strcmp(timing_flag, "1");
+    uint64_t start = timed ? now_ns() : 0, gpu_ns = 0;
+    const char *backend = timed && decode4_selected() ? "metal4" : "classic";
+    id<MTLBuffer> gpu = gpu_decode(src, src_len, *out_size, timed ? &gpu_ns : NULL);
+    uint64_t decoded = timed ? now_ns() : 0;
     int valid=gpu!=nil;
     if (valid && known) { CC_SHA256(gpu.contents,*out_size,digest); valid=!memcmp(digest,known->decoded,sizeof digest); }
+    uint64_t verified = timed ? now_ns() : 0;
     if (!valid) {
         unsigned n=atomic_fetch_add(&gpu_fallbacks,1)+1;
         if (n<=4 || n%256==0) LOG("MCSM GPU inflate: CPU fallback %u, %u bytes",n,src_len);
-        return guest_page(dst,out_size,src,src_len);
+        int result = guest_page(dst,out_size,src,src_len);
+        if (timed) LOG("MCSM page timing: ns=%llu page=%u manifest_index=%u in_bytes=%u result=%s backend=%s decode_ns=%llu gpu_ns=%llu verify_ns=%llu copy_ns=0 fallback_ns=%llu",
+            (unsigned long long)(start-g_t0_ns), known->block, (unsigned)(known-mcsm_deflate_pages), src_len,
+            gpu ? "decoded_bytes_mismatch" : "decode_failed", backend, (unsigned long long)(decoded-start), (unsigned long long)gpu_ns,
+            (unsigned long long)(verified-decoded), (unsigned long long)(now_ns()-verified));
+        return result;
     }
     dm_guest_write_prepare(dst,*out_size); memcpy(dst,gpu.contents,*out_size);
+    if (timed) LOG("MCSM page timing: ns=%llu page=%u manifest_index=%u in_bytes=%u result=gpu_decode backend=%s decode_ns=%llu gpu_ns=%llu verify_ns=%llu copy_ns=%llu fallback_ns=0",
+        (unsigned long long)(start-g_t0_ns), known->block, (unsigned)(known-mcsm_deflate_pages), src_len, backend,
+        (unsigned long long)(decoded-start), (unsigned long long)gpu_ns,
+        (unsigned long long)(verified-decoded), (unsigned long long)(now_ns()-verified));
     if (!known) {
         static _Atomic unsigned other_hits;
         unsigned n=atomic_fetch_add(&other_hits,1)+1;

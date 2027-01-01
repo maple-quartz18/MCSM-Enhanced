@@ -70,13 +70,26 @@ python3 dm/gfx/tests/test_mcsm_mip_upload.py "$romfs"
 
 The NVN packaged upload can now try the verified chapter BC1 mip chains. It deswizzles the current pool bytes to validate the complete chain, selects matching cached GPU pages, and gathers all five levels into one padded Metal buffer. The upload batch writes each mip from that buffer. A modified or missing page, a mismatched mip, or a failed gather leaves the existing pool upload available. This optimization preserves the game's original read callback.
 
-Regenerate the combined boot and chapter table with the additional manifest argument.
+The Episode 5 single-level BC1 path uses the same verified-page cache and
+GPU gather. On first upload it deswizzles the current pool contents for a
+full-byte check against the manifest and the cached page. The retained
+gather buffer feeds the existing Metal upload batch. The page cache keys
+refer to manifest entries, so equal block numbers in separate archives
+do not identify the same page. An absent page, changed pool content,
+disabled path, or failed gather leaves the normal NVN upload available.
+See the [torch](../../games/010059C002AC2000/research/episode5-torch-mip-evidence.json)
+and [foliage](../../games/010059C002AC2000/research/episode5-foliage-mip-evidence.json)
+metadata for the narrow Episode 5 cohort.
+
+Regenerate the combined table with the additional manifest arguments.
 
 ```sh
 python3 scripts/mcsm_texture_manifest.py "$romfs" \
     dm/games/010059C002AC2000/research/texture-manifest.json \
     dm/gfx/tex/mcsm_deflate_allowlist.h \
-    --additional dm/games/010059C002AC2000/research/episode1-bc1-mip-evidence.json
+    --additional dm/games/010059C002AC2000/research/episode1-bc1-mip-evidence.json \
+    --additional dm/games/010059C002AC2000/research/episode5-torch-mip-evidence.json \
+    --additional dm/games/010059C002AC2000/research/episode5-foliage-mip-evidence.json
 ```
 
 The readback test uses the production page decoder and chapter gather. Run it once for the painting and once with `--texture skM0_chicken`. It also checks that a changed mip and a forced GPU failure reject the cached upload.
@@ -94,3 +107,54 @@ For the two verified Episode 1 chains, the manifest generator also derives an ag
 On M6, the two Episode 1 groups completed through the original callback with their original aggregate buffers unchanged. The chicken's live Metal texture matched all five mip digests. In the same process, entering Episode 1 and then returning to the main menu triggered new reads for both resources. The painting changed serial from 181 to 1158 and the chicken from 594 to 1487. Both new reads delivered a verified GPU aggregate and the second chicken texture matched all five digests again.
 
 A forced recovery run used the same compressed reads and restored the original aggregate buffers. The game's original callback copied the recovered bytes, and the five live chicken mip levels matched again. Texture tracing records submission-to-worker, decode/validation, gather and the enclosing Metal upload batch timing.
+
+
+The Episode 5 shortlist has a separate offline Metal suite. It builds a
+temporary manifest, decodes the supplied archive pages with the production
+decoder, and compares private-texture readback with CPU-decoded payloads.
+It exercises missing pages, a stale replacement, and shared-page retirement.
+
+```sh
+python3 dm/gfx/tests/test_mcsm_mip_upload.py "$romfs" --candidate-suite
+```
+
+For a live capture, use the [texture report tool](../../../scripts/mcsm_texture_report.py)
+to join one run's scene lifecycle, texture writes, fragment references in
+draw passes, direct staging, and optional `texraw` results. Supply the local
+image to verify the manifest ranges independently.
+
+```sh
+python3 scripts/mcsm_texture_report.py --log "$game_log" \
+    --manifest dm/games/010059C002AC2000/research/episode5-torch-mip-evidence.json \
+    --manifest dm/games/010059C002AC2000/research/episode5-foliage-mip-evidence.json \
+    --romfs "$romfs" --readback-dir "$readbacks" \
+    --scene adv_jungleFortressNight.scene --output report.json
+```
+
+For a paired run, set `DM_MCSM_TEXTURE_TIMING=1` in both launches and
+toggle `DM_MCSM_DIRECT_GPU` between them. Known-page timings record
+decode elapsed time, GPU execution time, byte verification, copying
+back to guest memory, and elapsed guest fallback if invoked. Single-level
+BC1 stages record pool wait, snapshot, manifest match, matched cache pages,
+gather encoding, GPU execution, completion wait, verification, and blit
+enqueue. A rejected gather records the reason and returns to the
+ordinary upload path. Enqueue is host time. It does not measure GPU
+blit completion, and decoder attempts do not count physical file reads.
+
+### Metal 4 compute validation
+
+Set `DM_MCSM_GATHER_BACKEND=metal4` for the single-level BC1 gather and
+`DM_MCSM_DEFLATE_BACKEND=metal4` for the page decoder and verified
+container batches. Each switch is independent. The command encoder
+consumes C records with GPU addresses and dispatch sizes. Metal 4 reserves one gather
+slot and three decoder slots, each with a reusable allocator, command
+buffer, argument table and parameter buffer. Each command makes its
+input and output buffers resident until completion. Contention or failed verification uses the
+existing fallback. Completion still precedes CPU verification and any
+data consumed by the game, and the existing NVN Metal 4 batch owns the
+final copy into the texture.
+
+```sh
+DM_MCSM_DEFLATE_BACKEND=metal4 DM_MCSM_GATHER_BACKEND=metal4 \
+    python3 dm/gfx/tests/test_mcsm_mip_upload.py "$romfs" --candidate-suite
+```

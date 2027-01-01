@@ -6,6 +6,8 @@ The scene-motion provider applies only to main build `c030115577de4703e8bdcf85ec
 
 The [resource manager research](RESOURCE_MANAGER.md) records archive indexing, job results, cache ownership and the limits of the current diagnostics. The [GPU DEFLATE path](../../gfx/tex/DEFLATE_GPU.md) batches verified pages for the day sky, title, landscape, Telltale logo and autosave icon. Each texture uses the original job handle and a Metal buffer for the NVN upload. On an isolated-save Mac run, the guest pixel locks kept their initial contents. GPU and forced CPU recovery readbacks matched the archive byte for byte. The tinfl takeover is build-gated and validated against the guest at startup. Full gameplay, general archive coverage and performance remain open.
 
+The [gameplay texture coverage plan](TEXTURE_COVERAGE_PLAN.md) defines how to capture, qualify and validate the next textures for GPU upload.
+
 ## Mac camera reprojection
 
 The full-size depth resolve (`3482cd1039164e18_b`) reads the scene depth before the HUD clears it. Its 768-byte fragment uniform block supplies current and previous view-projection rows 0–3 and 26–29, inverse view rows 18–20, projection scales 10–11, lens parameters at row 5 and depth conversion coefficients at row 34. Consecutive camera captures confirmed the previous matrix. Match the current frame, shader and 1280×720 R32Float output instead of a fixed texture number.

@@ -102,6 +102,56 @@ static void probe_str(uint64_t p) {
         }
     }
 }
+// Mac supplies an async-signal-safe bridge to the native state reporter.
+__attribute__((weak)) void front_mcsm_scene_state(unsigned episode, int entered) { (void)episode; (void)entered; }
+
+// MCSM's Scene::GetName returns this+0xe0. Symbol(String const&) confirms
+// the short-string tag in byte 0 and the long-string pointer at +0x10.
+static void mcsm_scene_lifecycle(ucontext_t *uc, int entered) {
+    uint64_t scene = uc->uc_mcontext->__ss.__x[19];
+    unsigned char header[24];
+    vm_size_t got = 0;
+    if (scene < 0x1000 ||
+        vm_read_overwrite(mach_task_self(), scene + 0xe0, sizeof header, (vm_address_t)header, &got) ||
+        got != sizeof header) return;
+
+    char name[128];
+    size_t len = header[0] >> 1;
+    if (header[0] & 1) {
+        uint64_t stored_len, ptr;
+        memcpy(&stored_len, header + 8, sizeof stored_len);
+        memcpy(&ptr, header + 16, sizeof ptr);
+        if (!stored_len || stored_len >= sizeof name || ptr < 0x1000 ||
+            vm_read_overwrite(mach_task_self(), ptr, stored_len, (vm_address_t)name, &got) ||
+            got != stored_len) return;
+        len = (size_t)stored_len;
+    } else {
+        if (!len || len >= sizeof header - 1) return;
+        memcpy(name, header + 1, len);
+    }
+    for (size_t j = 0; j < len; ++j) {
+        unsigned char ch = name[j];
+        if (ch < 0x20 || ch >= 0x7f || ch == '"' || ch == '\\') return;
+    }
+    uint64_t active;
+    if (!rd64(scene + 0xd8, &active) || !(active & 0xff)) return;
+    LOG("MCSM scene trace: ns=%llu event=%s frame=%llu scene=\"%.*s\"",
+        (unsigned long long)(now_ns() - g_t0_ns), entered ? "scene_registered" : "scene_deactivating",
+        (unsigned long long)dm_guest_frame(), (int)len, name);
+
+    // A registered scene can be UI or a background reference. Report
+    // only the primary scenes selected for the replay routes.
+    static const char fortress[] = "adv_jungleFortressNight.scene";
+    static const char treehouse[] = "adv_forestTreehouse.scene";
+    if (len == sizeof fortress - 1 && !memcmp(name, fortress, len))
+        front_mcsm_scene_state(5, entered);
+    else if (len == sizeof treehouse - 1 && !memcmp(name, treehouse, len))
+        front_mcsm_scene_state(1, entered);
+}
+
+static void mcsm_scene_enter(ucontext_t *uc) { mcsm_scene_lifecycle(uc, 1); }
+static void mcsm_scene_exit(ucontext_t *uc) { mcsm_scene_lifecycle(uc, 0); }
+
 // DM_PROBE_DUMP=module:offset:length[:file]: on the first hit of any probe, write that range of guest memory to a file (default run/platform/probe_dump.bin)
 static void probe_dump_once(void) {
     static int done; const char *e = getenv("DM_PROBE_DUMP"); if (done || !e) return; done = 1;
@@ -895,6 +945,29 @@ void probe_install(void) {
             }
             atomic_store(&g_resource_range_enabled,1);
             LOG("MCSM resource trace: enabled, maximum %u events per point",g_probe_limit);
+            break;
+        }
+    }
+    if (getenv("DM_MCSM_TEXTURE_TRACE") && dm_mcsm_scene_motion_enabled()) {
+        for (int k = 0; k < g_nmod; ++k) if (!strcmp(g_mod[k].name, "main")) {
+            module_t *m = &g_mod[k];
+            const uint64_t enter = 0x1896a0, leave = 0x186fe4;
+            // Enter follows the active-list insertion. Leave is about to
+            // clear the active byte while the Scene name is still readable.
+            bool usable = g_nprobe <= MAX_PROBE - 2 &&
+                *(const uint32_t *)(m->base + enter - 4) == 0xb9000109 &&
+                *(const uint32_t *)(m->base + enter) == 0xb941ae61 &&
+                *(const uint32_t *)(m->base + leave) == 0x3903627f &&
+                *(const uint32_t *)(m->base + 0x185058) == 0x91038000 &&
+                *(const uint32_t *)(m->base + 0x290c10) == 0x9a811521;
+            for (int j = 0; j < g_nprobe; ++j)
+                if (g_probe[j].at == (uintptr_t)m->base + enter ||
+                    g_probe[j].at == (uintptr_t)m->base + leave) usable = false;
+            if (usable) {
+                probe_add(m, enter, -1, mcsm_scene_enter);
+                probe_add(m, leave, -1, mcsm_scene_exit);
+                LOG("MCSM scene trace: guest lifecycle probes enabled");
+            } else LOG("MCSM scene trace: guest lifecycle probes skipped (signature, overlap or capacity)");
             break;
         }
     }

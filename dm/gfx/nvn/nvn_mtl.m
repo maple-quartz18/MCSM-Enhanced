@@ -9136,6 +9136,51 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             return mt;
         }
     }
+    if (dm_mcsm_scene_motion_enabled() && stamp && !prev && !need &&
+        !sparse && !linear && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 &&
+        t->d.format == NVN_FORMAT_RGBA_DXT1 && mt.pixelFormat == MTLPixelFormatBC1_RGBA &&
+        t->d.levels == 1 && d.mipmapLevelCount == 1 && t->d.samples <= 1 && !t->d.flags &&
+        dm_mcsm_single_bc1_candidate(t->d.width, t->d.height)) {
+        dm_mcsm_texture_timing timing = {0};
+        const char *timing_flag = getenv("DM_MCSM_TEXTURE_TIMING");
+        int timed = timing_flag && !strcmp(timing_flag, "1");
+        uint64_t start = timed ? now_ns() : 0, waited = start, prepared = start, queued = 0;
+        const char *disabled = dm_mcsm_gather_disabled_reason();
+        timing.result = disabled ? disabled : "snapshot_failed";
+        void *buffer = NULL;
+        if (!disabled) {
+            if (tex_cpu_wait(t)) { *stamp = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size); }
+            if (timed) waited = now_ns();
+            size_t pitch = ((size_t)t->d.width + 3) / 4 * 8;
+            uint8_t *snapshot = malloc(total);
+            int valid = snapshot && !nvn_deswizzle(&t->d, 0, 0, t->mem, snapshot, pitch);
+            if (timed) prepared = now_ns();
+            if (valid) buffer = dm_mcsm_single_bc1_gather_timed(snapshot, total, t->d.width, t->d.height,
+                                                               timed ? &timing : NULL);
+            free(snapshot);
+            if (buffer) {
+                uint64_t enqueue_start = timed ? now_ns() : 0;
+                id<MTLBuffer> staging = CFBridgingRelease(buffer);
+                up_begin();
+                res_add(staging);
+                [g_up_keep addObject:staging];
+                up_blit_add(staging, 0, pitch, total, MTLSizeMake(t->d.width, t->d.height, 1), mt, 0, 0);
+                [g_up_texs addObject:mt];
+                if (timed) queued = now_ns() - enqueue_start;
+                MLOG("MCSM direct GPU: verified single-level BC1 staging -> Metal texture ser=%llu bytes=%zu",
+                     (unsigned long long)t->serial, total);
+                if (!g_cb) up_flush();
+            }
+        }
+        if (timed) MLOG("MCSM texture timing: ns=%llu ser=%llu bytes=%zu result=%s backend=%s pages_needed=%u pages_reused=%u pool_wait_ns=%llu snapshot_ns=%llu match_ns=%llu cache_ns=%llu encode_ns=%llu wait_ns=%llu gather_gpu_ns=%llu verify_ns=%llu enqueue_ns=%llu",
+            (unsigned long long)(start-g_t0_ns), (unsigned long long)t->serial, total, timing.result,
+            timing.backend ? timing.backend : "none", timing.pages_needed, timing.pages_reused, (unsigned long long)(waited-start),
+            (unsigned long long)(prepared-waited), (unsigned long long)timing.match_ns,
+            (unsigned long long)timing.cache_ns, (unsigned long long)timing.encode_ns,
+            (unsigned long long)timing.wait_ns, (unsigned long long)timing.gather_gpu_ns,
+            (unsigned long long)timing.verify_ns, (unsigned long long)queued);
+        if (buffer) return mt;
+    }
     if (bc3_first_enabled() && stamp && !prev && !need && !sparse && !linear && !rb_shift && !rgb3 &&
         t->d.target == NVN_TEXTURE_TARGET_2D && t->d.format == NVN_FORMAT_RGBA_DXT5 &&
         t->d.depth == 1 && t->d.levels == 1 &&
@@ -45972,6 +46017,10 @@ static void present_ring_free(void) {   // caller drained g_pq_inflight (every c
     for (int k = 0; k < 3; k++) if (g_pring[k].tex) { res_remove(g_pring[k].tex); g_pring[k].tex = g_pring[k].view = nil; freed = 1; }
     if (freed) res_commit();
 }
+__attribute__((weak)) void front_mcsm_graphics_sample(unsigned height, int generated) {
+    (void)height; (void)generated;
+}
+
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
@@ -46233,6 +46282,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
     }
 #endif
+    if (mc_title()) front_mcsm_graphics_sample(reconstructed ? (unsigned)show.height : 0,
+                                               reconstructed && (serial & (1ull << 40)));
     (void)frame;
     return 1;
 }

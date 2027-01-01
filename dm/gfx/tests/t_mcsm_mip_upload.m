@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include "../../host/dm.h"
 #include "../nvn/host_msl.h"
 #include "../tex/mcsm_direct_layout.h"
@@ -11,7 +12,7 @@
 static NSString *shader_source;
 module_t *module_of(const void *p) { (void)p; return NULL; }
 uint64_t g_t0_ns;
-uint64_t now_ns(void) { return 0; }
+uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 uint32_t thr_cur_handle(void) { return 0; }
 void dm_thread_native_wait(int entering) { (void)entering; }
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; }
@@ -28,17 +29,193 @@ static int unexpected_cpu(uint8_t *dst, const uint32_t *size, const uint8_t *src
     (void)dst; (void)size; (void)src; (void)bytes;
     return 0;
 }
+int dm_mcsm_single_bc1_candidate(unsigned, unsigned);
+void *dm_mcsm_single_bc1_gather(const uint8_t *, size_t, unsigned, unsigned);
+
+static void verify_bc1_blit(id<MTLDevice> device, id<MTLBuffer> upload,
+                            NSData *expected, unsigned width, unsigned height) {
+    size_t pitch = ((size_t)width + 3) / 4 * 8;
+    size_t bytes = pitch * (((size_t)height + 3) / 4);
+    assert(expected.length == bytes && upload.length == bytes);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+        width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc];
+    id<MTLBuffer> readback = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    assert(texture && readback && blit);
+    MTLSize size = MTLSizeMake(width, height, 1);
+    MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    [blit copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:bytes
+               sourceSize:size toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && !memcmp(expected.bytes, readback.contents, bytes));
+}
+
+static void verify_single(id<MTLDevice> device, NSData *packed, NSData *expected,
+                          uint32_t offset, unsigned width, unsigned height) {
+    const uint32_t page_size = 65536;
+    size_t pitch = ((size_t)width + 3) / 4 * 8;
+    size_t rows = ((size_t)height + 3) / 4;
+    size_t bytes = pitch * rows;
+    assert(expected.length == bytes && offset <= page_size && bytes <= page_size - offset);
+    uint8_t *page = malloc(page_size);
+    assert(page && dm_mcsm_single_bc1_candidate(width, height));
+    assert(!dm_mcsm_single_bc1_gather(expected.bytes, bytes, width, height));
+    assert(dm_mcsm_deflate_page(page, &page_size, packed.bytes, (uint32_t)packed.length));
+    assert(!memcmp(page + offset, expected.bytes, bytes));
+    page[offset] ^= 1;
+    assert(!dm_mcsm_single_bc1_gather(page + offset, bytes, width, height));
+    page[offset] ^= 1;
+    assert(!dm_mcsm_single_bc1_gather(page + offset, bytes, width + 4, height));
+    setenv("DM_MCSM_DIRECT_GPU_TEST_FAIL", "1", 1);
+    assert(!dm_mcsm_single_bc1_gather(page + offset, bytes, width, height));
+    unsetenv("DM_MCSM_DIRECT_GPU_TEST_FAIL");
+    id<MTLBuffer> upload = CFBridgingRelease(dm_mcsm_single_bc1_gather(page + offset, bytes, width, height));
+    assert(upload);
+    assert(!dm_mcsm_single_bc1_gather(page + offset, bytes, width, height));
+    free(page);
+    verify_bc1_blit(device, upload, expected, width, height);
+    printf("Single-level BC1 GPU decode and Metal upload: %ux%u, %zu bytes match\n", width, height, bytes);
+}
+
+#if defined(DM_MCSM_PAGE_CACHE_TEST)
+#include <mcsm_deflate_allowlist.h>
+int dm_mcsm_test_page_publish(unsigned, const uint8_t *);
+unsigned dm_mcsm_test_page_count(void);
+void dm_mcsm_test_page_clear(void);
+
+static void decode_candidate_page(NSString *path) {
+    const uint32_t size = 65536;
+    NSData *packed = [NSData dataWithContentsOfFile:path];
+    uint8_t *guest = malloc(size);
+    assert(guest && packed.length && dm_mcsm_deflate_page(guest, &size, packed.bytes, (uint32_t)packed.length));
+    free(guest);
+}
+
+static id<MTLBuffer> gather_candidate_timed(NSDictionary *row, NSData *expected, dm_mcsm_texture_timing *timing) {
+    return CFBridgingRelease(dm_mcsm_single_bc1_gather_timed(expected.bytes, expected.length,
+        [row[@"width"] unsignedIntValue], [row[@"height"] unsignedIntValue], timing));
+}
+
+static id<MTLBuffer> gather_candidate(NSDictionary *row, NSData *expected) {
+    return gather_candidate_timed(row, expected, NULL);
+}
+
+static void blit_candidate(id<MTLDevice> dev, NSDictionary *row, id<MTLBuffer> upload, NSData *expected) {
+    verify_bc1_blit(dev, upload, expected, [row[@"width"] unsignedIntValue], [row[@"height"] unsignedIntValue]);
+}
+
+static void verify_candidate_suite(id<MTLDevice> dev, NSString *path) {
+    NSArray<NSDictionary *> *rows = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path]
+                                                                      options:0 error:nil];
+    assert(rows.count == 6);
+    NSMutableOrderedSet<NSString *> *uniquePages = [NSMutableOrderedSet orderedSet];
+    for (NSDictionary *row in rows) {
+        NSArray<NSString *> *pages = row[@"pages"];
+        NSData *expected = [NSData dataWithContentsOfFile:row[@"expected"]];
+        assert(expected.length && pages.count);
+        [uniquePages addObjectsFromArray:pages];
+        // Leave out each required page in turn, including an interior page.
+        for (NSUInteger missing = 0; missing < pages.count; ++missing) {
+            dm_mcsm_test_page_clear();
+            for (NSUInteger i = 0; i < pages.count; ++i)
+                if (i != missing) decode_candidate_page(pages[i]);
+            unsigned cached = dm_mcsm_test_page_count();
+            dm_mcsm_texture_timing probe = {0};
+            assert(!gather_candidate_timed(row, expected, &probe));
+            assert(!strcmp(probe.result, "cache_miss") && probe.pages_needed == pages.count &&
+                   probe.pages_reused == missing);
+            assert(dm_mcsm_test_page_count() == cached);
+            id<MTLBuffer> fallback = [dev newBufferWithBytes:expected.bytes length:expected.length
+                                                    options:MTLResourceStorageModeShared];
+            blit_candidate(dev, row, fallback, expected);
+        }
+        dm_mcsm_test_page_clear();
+        for (NSString *page in pages) decode_candidate_page(page);
+        unsigned cached = dm_mcsm_test_page_count();
+        const char *name = [row[@"name"] UTF8String];
+        unsigned layout = 0;
+        while (layout < sizeof texture_layouts / sizeof texture_layouts[0] &&
+               strcmp(texture_layouts[layout].name, name)) ++layout;
+        assert(layout < sizeof texture_layouts / sizeof texture_layouts[0]);
+        uint8_t *stale = calloc(65536, 1);
+        assert(stale && dm_mcsm_test_page_publish(texture_layouts[layout].first_page, stale));
+        free(stale);
+        dm_mcsm_texture_timing probe = {0};
+        assert(!gather_candidate_timed(row, expected, &probe));
+        assert(!strcmp(probe.result, "cache_bytes_mismatch"));
+        assert(dm_mcsm_test_page_count() == cached);
+        decode_candidate_page(pages.firstObject);
+        assert(dm_mcsm_test_page_count() == cached);
+
+        NSMutableData *changed = [expected mutableCopy];
+        ((uint8_t *)changed.mutableBytes)[changed.length - 1] ^= 1;
+        probe = (dm_mcsm_texture_timing){0};
+        assert(!gather_candidate_timed(row, changed, &probe));
+        assert(!strcmp(probe.result, "manifest_mismatch"));
+        setenv("DM_MCSM_DIRECT_GPU_TEST_FAIL", "1", 1);
+        probe = (dm_mcsm_texture_timing){0};
+        assert(!gather_candidate_timed(row, expected, &probe));
+        assert(!strcmp(probe.result, "forced_failure"));
+        unsetenv("DM_MCSM_DIRECT_GPU_TEST_FAIL");
+        assert(dm_mcsm_test_page_count() == cached);
+        probe = (dm_mcsm_texture_timing){0};
+        blit_candidate(dev, row, gather_candidate_timed(row, expected, &probe), expected);
+        assert(!strcmp(probe.result, "gpu_staging") && probe.pages_needed == pages.count &&
+               probe.pages_reused == pages.count && probe.encode_ns > 0 && probe.wait_ns > 0);
+        assert(!gather_candidate(row, expected));
+        // Republish after retirement and check that the new entry works.
+        for (NSString *page in pages) decode_candidate_page(page);
+        blit_candidate(dev, row, gather_candidate(row, expected), expected);
+        printf("%s: %lu pages, %lu bytes; missing-page fallback, replacement, and retry passed\n",
+               [row[@"name"] UTF8String], (unsigned long)pages.count, (unsigned long)expected.length);
+    }
+    dm_mcsm_test_page_clear();
+    for (NSString *page in uniquePages) decode_candidate_page(page);
+    // The suite visits tree G before tree H. Page 4030 is decoded just
+    // once and is still available for H after G retires its cache entry.
+    for (NSDictionary *row in rows) {
+        NSData *expected = [NSData dataWithContentsOfFile:row[@"expected"]];
+        blit_candidate(dev, row, gather_candidate(row, expected), expected);
+    }
+    assert(dm_mcsm_test_page_count() == 0);
+    printf("Shared-page batch: %lu physical pages decoded once for %lu uploads\n",
+           (unsigned long)uniquePages.count, (unsigned long)rows.count);
+}
+#endif
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 7) return 2;
+#if defined(DM_MCSM_PAGE_CACHE_TEST)
+        if (argc == 4 && !strcmp(argv[2], "--candidate-suite")) {
+            shader_source = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
+            assert(shader_source && dm_mcsm_deflate_prepare());
+            dm_mcsm_deflate_set_original((void *)unexpected_cpu);
+            verify_candidate_suite(MTLCreateSystemDefaultDevice(), @(argv[3]));
+            return 0;
+        }
+#endif
+        if (argc != 7 && argc != 9) return 2;
         shader_source = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
         NSData *packed = [NSData dataWithContentsOfFile:@(argv[2])];
         NSData *expected = [NSData dataWithContentsOfFile:@(argv[3])];
         uint32_t offset = (uint32_t)strtoul(argv[4], NULL, 10);
-        assert(shader_source && packed.length && expected.length == 2728 && offset <= 65536-expected.length);
+        assert(shader_source && packed.length && expected.length && expected.length <= 65536 && offset <= 65536 - expected.length);
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         assert(dm_mcsm_deflate_prepare());
         dm_mcsm_deflate_set_original((void *)unexpected_cpu);
+        if (argc == 9) {
+            verify_single(dev, packed, expected, offset, (unsigned)strtoul(argv[7], NULL, 10), (unsigned)strtoul(argv[8], NULL, 10));
+            return 0;
+        }
+        assert(expected.length == 2728);
         const unsigned block = (unsigned)strtoul(argv[5], NULL, 10);
         const uint64_t physical = strtoull(argv[6], NULL, 10);
         const uint64_t bounds[] = {physical, physical + packed.length};

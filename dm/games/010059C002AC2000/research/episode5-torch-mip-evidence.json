@@ -1,0 +1,14 @@
+[
+  {
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 168,
+    "height": 52,
+    "sha256": "a7528100639593357ba61fcdb4db898d68f97b8759844f5890ab99e0a0ea41b2",
+    "logical_offset": 255277366,
+    "name": "obj_torchesJungleFortressNight_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2"
+  }
+]

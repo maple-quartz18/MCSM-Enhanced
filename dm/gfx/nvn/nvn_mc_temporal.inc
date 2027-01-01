@@ -226,6 +226,11 @@ static void mc_encode(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> co
     int cut=mc_active && mc_cut(mc_camera,mc_prev_camera);
     BOOL reset = !mc_active || mc_seq + 1 != g_snap[k].seq || mc_last_depth != mc_depth_serial ||
         mc_last_frame + 1 != mc_depth_frame || cut || !mc_slots[pk].valid || mc_slots[pk].separated!=separate;
+    if ((cut || !mc_active) && getenv("DM_MCSM_TEXTURE_TRACE")) {
+        LOG("MCSM scene trace: ns=%llu event=%s frame=%llu",
+            (unsigned long long)(now_ns() - g_t0_ns), cut ? "camera_cut" : "camera_resume",
+            (unsigned long long)mc_depth_frame);
+    }
     if (cut) MLOG("MCSM: camera cut at frame %llu, reset both histories",(unsigned long long)mc_depth_frame);
     if (!reset && !mc_same_vp(mc_last_vp, mc_camera + 26)) reset=YES;
     memcpy(mc_last_vp,mc_camera,sizeof mc_last_vp);

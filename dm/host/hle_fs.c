@@ -2089,6 +2089,21 @@ static int vf_open(const char *path, int mode, uint64_t *out) {
     return opened;
 }
 
+// Opening episode data is a loading hint: archives may be opened before
+// the player enters any scene and may stay open across scene changes.
+static void mcsm_trace_episode_archive(const char *path) {
+    static const char prefix[] = "MCSM_nx_Minecraft10";
+    static const char suffix[] = "_data.ttarch2";
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    if (strncmp(name, prefix, sizeof(prefix) - 1)) return;
+    char episode = name[sizeof(prefix) - 1];
+    if (episode < '1' || episode > '8' || strcmp(name + sizeof(prefix), suffix)) return;
+    if (!getenv("DM_MCSM_TEXTURE_TRACE") || !dm_mcsm_scene_motion_enabled()) return;
+    LOG("MCSM scene trace: ns=%llu event=episode_archive_open episode=%c archive=%s",
+        (unsigned long long)(now_ns() - g_t0_ns), episode, name);
+}
+
 // ---------- Files ----------
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");
@@ -2104,6 +2119,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
             LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
         *out = FH_OUT(IMG_HANDLE(mi, k));
         fslog_open(IMG_HANDLE(mi, k), path);
+        mcsm_trace_episode_archive(path);
         if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
         return RES_OK;
     }

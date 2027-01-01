@@ -37,3 +37,16 @@ dm_mcsm_payload dm_mcsm_chapter_take(const void *texture, uint64_t serial, unsig
 
 int dm_mcsm_chapter_range(unsigned block, unsigned offset, unsigned *archive_size, unsigned *archive_pages, const char **archive);
 const uint8_t *dm_mcsm_chapter_read_output(const void *job);
+
+// Optional single-level BC1 timing. Nanoseconds on the host clock except
+// gather_gpu_ns, which is the command buffer's GPU execution duration.
+typedef struct {
+    const char *result, *backend;
+    unsigned pages_needed, pages_reused;
+    uint64_t match_ns, cache_ns, encode_ns, wait_ns, gather_gpu_ns, verify_ns;
+} dm_mcsm_texture_timing;
+int dm_mcsm_single_bc1_candidate(unsigned width, unsigned height);
+const char *dm_mcsm_gather_disabled_reason(void);
+void *dm_mcsm_single_bc1_gather_timed(const uint8_t *expected, size_t len, unsigned width, unsigned height,
+                                     dm_mcsm_texture_timing *timing);
+void *dm_mcsm_single_bc1_gather(const uint8_t *expected, size_t len, unsigned width, unsigned height);

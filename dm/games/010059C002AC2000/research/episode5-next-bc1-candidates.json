@@ -1,0 +1,266 @@
+[
+  {
+    "name": "obj_treeSingleJungleFortressNightJ_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "00c65dfdf3114cc2",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 72,
+    "height": 196,
+    "bytes": 7056,
+    "sha256": "fd2ed6c2ba9493ee268070fe2b347a39c7d5eed91409d3f9e1be2c345f38bcb1",
+    "logical_offset": 264283331,
+    "logical_end_exclusive": 264290387,
+    "pages": [
+      {
+        "block": 4032,
+        "physical_start": 85854331,
+        "physical_end_exclusive": 85877282,
+        "payload_bytes": 7056
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 1030,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 4
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 1027,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  },
+  {
+    "name": "obj_treeSingleJungleFortressNightG_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "701a814a1dab1bea",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 96,
+    "height": 300,
+    "bytes": 14400,
+    "sha256": "943014220f345ad658ee4891758087e3e4eea4b8c952f8090ddf73e34661e8c7",
+    "logical_offset": 264125733,
+    "logical_end_exclusive": 264140133,
+    "pages": [
+      {
+        "block": 4030,
+        "physical_start": 85792440,
+        "physical_end_exclusive": 85827338,
+        "payload_bytes": 14400
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 1026,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 4
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 1030,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  },
+  {
+    "name": "obj_treeSingleJungleFortressNightB_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "0e76e9ae0699b19b",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 92,
+    "height": 364,
+    "bytes": 16744,
+    "sha256": "44834127ca9db102adc7700e1a20bd964fe1182b9c2711b731f7dc52a26d5268",
+    "logical_offset": 263715780,
+    "logical_end_exclusive": 263732524,
+    "pages": [
+      {
+        "block": 4023,
+        "physical_start": 85602212,
+        "physical_end_exclusive": 85627981,
+        "payload_bytes": 1084
+      },
+      {
+        "block": 4024,
+        "physical_start": 85627981,
+        "physical_end_exclusive": 85658461,
+        "payload_bytes": 15660
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 1022,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 4
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 1024,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  },
+  {
+    "name": "obj_treeSingleJungleFortressNightH_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "f2ae386630fce579",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 108,
+    "height": 188,
+    "bytes": 10152,
+    "sha256": "c41d2a0d3d991b8f663853d223f79d0eb638d8b26dc366431ca99d6c5e38c3fb",
+    "logical_offset": 264168417,
+    "logical_end_exclusive": 264178569,
+    "pages": [
+      {
+        "block": 4030,
+        "physical_start": 85792440,
+        "physical_end_exclusive": 85827338,
+        "payload_bytes": 7199
+      },
+      {
+        "block": 4031,
+        "physical_start": 85827338,
+        "physical_end_exclusive": 85854331,
+        "payload_bytes": 2953
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 1025,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 4
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 1029,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  },
+  {
+    "name": "obj_ravineWallJungleFortressNightB_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "09ed22085116b1ba",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 272,
+    "height": 672,
+    "bytes": 91392,
+    "sha256": "c6c7db73795e7193363992e858069793ea5787d26b093136172c9785f5a9d1f8",
+    "logical_offset": 248804119,
+    "logical_end_exclusive": 248895511,
+    "pages": [
+      {
+        "block": 3796,
+        "physical_start": 81307265,
+        "physical_end_exclusive": 81349711,
+        "payload_bytes": 36073
+      },
+      {
+        "block": 3797,
+        "physical_start": 81349711,
+        "physical_end_exclusive": 81391988,
+        "payload_bytes": 55319
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 979,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 4
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 980,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  },
+  {
+    "name": "obj_ravineWallJungleFortressNightA_000",
+    "archive": "MCSM_nx_Minecraft105_txmesh.ttarch2",
+    "symbol": "23c905aba7f8d795",
+    "format": "BC1",
+    "levels": 1,
+    "mip": 0,
+    "layer": 0,
+    "width": 408,
+    "height": 856,
+    "bytes": 174624,
+    "sha256": "6c108176f60cd5037c905437e31e2924b8bad3c524eee269a9574f6369bfd081",
+    "logical_offset": 248138891,
+    "logical_end_exclusive": 248313515,
+    "pages": [
+      {
+        "block": 3786,
+        "physical_start": 80985169,
+        "physical_end_exclusive": 81029094,
+        "payload_bytes": 45941
+      },
+      {
+        "block": 3787,
+        "physical_start": 81029094,
+        "physical_end_exclusive": 81076455,
+        "payload_bytes": 65536
+      },
+      {
+        "block": 3788,
+        "physical_start": 81076455,
+        "physical_end_exclusive": 81122084,
+        "payload_bytes": 63147
+      }
+    ],
+    "draw_evidence": [
+      {
+        "run": "baseline_upload_trace",
+        "serial": 980,
+        "frame": 2319,
+        "pass": 24624,
+        "distinct_draw_passes": 7
+      },
+      {
+        "run": "gpu_cohort_replay",
+        "serial": 981,
+        "frame": 2263,
+        "pass": 23156,
+        "distinct_draw_passes": 4
+      }
+    ]
+  }
+]

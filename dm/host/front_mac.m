@@ -56,6 +56,110 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if __has_include(<StateReporting/StateReporting.h>)
+#import <StateReporting/StateReporting.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+
+static _Atomic int g_mcsm_state_fd = -1;
+static dispatch_source_t g_mcsm_state_source, g_mcsm_graphics_timer;
+static _Atomic unsigned g_mcsm_real_output, g_mcsm_generated_output;
+
+void front_mcsm_graphics_sample(unsigned height, int generated) {
+    if (atomic_load_explicit(&g_mcsm_state_fd, memory_order_relaxed) < 0) return;
+    if (generated) atomic_store_explicit(&g_mcsm_generated_output, height, memory_order_relaxed);
+    else atomic_store_explicit(&g_mcsm_real_output, height + 1, memory_order_relaxed);
+}
+
+API_AVAILABLE(macos(27.0))
+static void mcsm_graphics_start(SRStateReporter *graphics) {
+    g_mcsm_graphics_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!g_mcsm_graphics_timer) return;
+    dispatch_source_set_timer(g_mcsm_graphics_timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                              NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_event_handler(g_mcsm_graphics_timer, ^{
+        static unsigned previous, reported;
+        unsigned real = atomic_exchange_explicit(&g_mcsm_real_output, 0, memory_order_relaxed);
+        unsigned generated = atomic_exchange_explicit(&g_mcsm_generated_output, 0, memory_order_relaxed);
+        if (!real) { previous = 0; return; }
+        unsigned height = real - 1;
+        BOOL interpolated = height && height == generated;
+        unsigned sample = (real << 1) | interpolated;
+        if (sample == previous && sample != reported) {
+            NSString *label = !height ? @"Standard presentation" :
+                interpolated ? @"Temporal with Apple interpolation" : @"Temporal";
+            [graphics reportTransitionToStateLabel:label
+                                     stableMetadata:height ? @{@"temporalHeight": @(height)} : nil
+                                   volatileMetadata:nil];
+            reported = sample;
+            LOG("MCSM StateReporting: graphics height=%u interpolated=%d", height, interpolated);
+        }
+        previous = sample;
+    });
+    dispatch_resume(g_mcsm_graphics_timer);
+}
+
+// Invoked from the guest SIGTRAP handler. No Objective-C, locks, or
+// dispatch calls here. The main queue owns the long-lived reporters.
+void front_mcsm_scene_state(unsigned episode, int entered) {
+    int fd = atomic_load_explicit(&g_mcsm_state_fd, memory_order_relaxed);
+    if (fd < 0) return;
+    unsigned char event = (unsigned char)(episode * 2 + (entered != 0));
+    int saved_errno = errno;
+    (void)write(fd, &event, sizeof event);
+    errno = saved_errno;
+}
+
+static void mcsm_state_start(void) {
+    if (!DM_GAME_MCSM_SCENE_MOTION || !getenv("DM_MCSM_TEXTURE_TRACE")) return;
+    if (@available(macOS 27.0, *)) {
+        if (!dlopen("/System/Library/Frameworks/StateReporting.framework/StateReporting", RTLD_LAZY | RTLD_LOCAL)) {
+            LOG("MCSM StateReporting: framework unavailable");
+            return;
+        }
+        Class reporter_class = NSClassFromString(@"SRStateReporter");
+        if (!reporter_class) return;
+        SRStateReporter *scene = [reporter_class reporterForDomain:@"org.nxnative.mcsm.scene"];
+        SRStateReporter *progress = [reporter_class reporterForDomain:@"org.nxnative.mcsm.progress"];
+        int channel[2];
+        if (pipe(channel) != 0) return;
+        if (fcntl(channel[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(channel[1], F_SETFL, O_NONBLOCK) < 0 ||
+            fcntl(channel[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(channel[1], F_SETFD, FD_CLOEXEC) < 0) {
+            close(channel[0]); close(channel[1]);
+            return;
+        }
+        int input = channel[0];
+        g_mcsm_state_source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)input, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(g_mcsm_state_source, ^{
+            static unsigned active_episode;
+            unsigned char events[32];
+            ssize_t count;
+            while ((count = read(input, events, sizeof events)) > 0) {
+                for (ssize_t i = 0; i < count; ++i) {
+                    unsigned episode = events[i] / 2;
+                    BOOL entered = events[i] & 1;
+                    if (entered ? active_episode == episode : active_episode != episode) continue;
+                    active_episode = entered ? episode : 0;
+                    id episodeLabel = entered ? [NSString stringWithFormat:@"Episode %u", episode] : @"Progress unconfirmed";
+                    NSString *sceneLabel = episode == 1 ? @"Forest Treehouse" : @"Jungle Fortress at Night";
+                    NSString *sceneID = episode == 1 ? @"adv_forestTreehouse.scene" : @"adv_jungleFortressNight.scene";
+                    [progress reportTransitionToStateLabel:episodeLabel
+                                           stableMetadata:entered ? @{@"episode": @(episode)} : nil volatileMetadata:nil];
+                    [scene reportTransitionToStateLabel:entered ? sceneLabel : @"Outside verified scene"
+                                        stableMetadata:entered ? @{@"id": sceneID} : nil volatileMetadata:nil];
+                    LOG("MCSM StateReporting: scene %s episode=%u", entered ? "entered" : "ended", episode);
+                }
+            }
+        });
+        dispatch_resume(g_mcsm_state_source);
+        atomic_store_explicit(&g_mcsm_state_fd, channel[1], memory_order_relaxed);
+        mcsm_graphics_start([reporter_class reporterForDomain:@"org.nxnative.mcsm.graphics"]);
+    }
+}
+#else
+static void mcsm_state_start(void) {}
+#endif
+
 
 static CAMetalLayer *g_layer;
 static key_map g_keys;         // keyboard bindings (DM_KEYMAP, input_map.h)
@@ -2878,6 +2982,7 @@ void front_run(void (*guest)(void)) {
         });
         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
         input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
+        mcsm_state_start();
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
         static guest_arg ga; ga.fn = guest;
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the Episode 1 BC1 mip chain from a local ROMFS image on Metal."""
+"""Verify BC1 uploads from a local ROMFS image on Metal."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,8 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 EVIDENCE = HERE.parents[1] / 'games/010059C002AC2000/research/episode1-bc1-mip-evidence.json'
+EPISODE5_EVIDENCE = tuple(EVIDENCE.parent.glob('episode5-*-mip-evidence.json'))
+CANDIDATES = EVIDENCE.with_name('episode5-next-bc1-candidates.json')
 PAGE = 65536
 
 
@@ -42,12 +44,70 @@ def archive_page(image, archive, page):
         return f.read(hi-lo), lo
 
 
+def compile_readback(output, decoder, options=()):
+    tex = HERE.parent / 'tex'
+    subprocess.run(['clang', '-O1', '-Wall', '-Werror', '-fobjc-arc', *options,
+                    '-I'+str(HERE.parents[1]/'host'), '-I'+str(HERE.parent/'nvn/include'),
+                    '-I'+str(tex), str(HERE/'t_mcsm_mip_upload.m'), str(decoder),
+                    str(tex/'mcsm_tinfl115.c'), '-framework', 'Foundation',
+                    '-framework', 'Metal', '-o', str(output)], check=True)
+
+
+def verify_candidates(romfs):
+    candidates = json.loads(CANDIDATES.read_text())
+    with tempfile.TemporaryDirectory(prefix='mcsm-cross-page-test-') as testdir:
+        tmp = Path(testdir)
+        generator = HERE.parents[2] / 'scripts/mcsm_texture_manifest.py'
+        subprocess.run(['python3', str(generator), str(romfs), str(CANDIDATES),
+                        str(tmp/'mcsm_deflate_allowlist.h')], check=True)
+        # Quoted includes resolve the temporary allowlist first. The
+        # packaged host continues to use its own production allowlist.
+        decoder = tmp/'mcsm_gpu_deflate.m'
+        decoder.write_bytes((HERE.parent/'tex/mcsm_gpu_deflate.m').read_bytes())
+        pages = {}
+        fixture = []
+        for row in candidates:
+            archive = row['archive']
+            first, inside = divmod(row['logical_offset'], PAGE)
+            count = (inside + row['bytes'] + PAGE - 1) // PAGE
+            selected = []
+            for block in range(first, first+count):
+                key = archive, block
+                if key not in pages:
+                    packed, _ = archive_page(romfs, archive, block)
+                    plain = zlib.decompress(packed, -15)
+                    if len(plain) != PAGE:
+                        raise ValueError(f'invalid archive page: {archive}:{block}')
+                    path = tmp/f'page-{len(pages)}'
+                    path.write_bytes(packed)
+                    pages[key] = path, plain
+                selected.append(pages[key])
+            expected = b''.join(data for _, data in selected)[inside:inside+row['bytes']]
+            if hashlib.sha256(expected).hexdigest() != row['sha256']:
+                raise ValueError(f"local archive differs for {row['name']}")
+            payload = tmp/f"{row['name']}.expected"
+            payload.write_bytes(expected)
+            fixture.append(dict(name=row['name'], width=row['width'], height=row['height'],
+                                expected=str(payload), pages=[str(path) for path, _ in selected]))
+        manifest = tmp/'fixtures.json'
+        manifest.write_text(json.dumps(fixture))
+        exe = tmp/'readback'
+        compile_readback(exe, decoder, ('-DDM_MCSM_PAGE_CACHE_TEST', '-I'+str(tmp)))
+        subprocess.run([str(exe), str(HERE.parent/'msl/mcsm_deflate.metal'), '--candidate-suite', str(manifest)],
+                       check=True, env=dict(os.environ, MTL_DEBUG_LAYER='1'))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('romfs', type=Path)
-    p.add_argument('--texture', default='obj_paintingOrderStoneA', choices=('obj_paintingOrderStoneA','skM0_chicken'))
+    rows = [row for path in (EVIDENCE, *EPISODE5_EVIDENCE) for row in json.loads(path.read_text())]
+    p.add_argument('--texture', default='obj_paintingOrderStoneA', choices=sorted({row['name'] for row in rows}))
+    p.add_argument('--candidate-suite', action='store_true', help='test the offline Episode 5 shortlist')
     args = p.parse_args()
-    evidence = sorted((row for row in json.loads(EVIDENCE.read_text())
+    if args.candidate_suite:
+        verify_candidates(args.romfs)
+        return
+    evidence = sorted((row for row in rows
                        if row['name'] == args.texture), key=lambda row: -row['mip'])
     archive = evidence[0]['archive']
     start = evidence[0]['logical_offset']
@@ -73,13 +133,10 @@ def main():
         (tmp/'page').write_bytes(packed)
         (tmp/'expected').write_bytes(expected)
         exe = tmp/'readback'
-        subprocess.run(['clang', '-O1', '-Wall', '-Werror', '-fobjc-arc',
-                        '-I'+str(HERE.parents[1]/'host'), '-I'+str(HERE.parent/'nvn/include'),
-                        str(HERE/'t_mcsm_mip_upload.m'), str(HERE.parent/'tex/mcsm_gpu_deflate.m'),
-                        str(HERE.parent/'tex/mcsm_tinfl115.c'), '-framework', 'Foundation',
-                        '-framework', 'Metal', '-o', str(exe)], check=True)
+        compile_readback(exe, HERE.parent/'tex/mcsm_gpu_deflate.m')
+        dimensions = [str(evidence[0][axis]) for axis in ('width', 'height')] if len(evidence) == 1 else []
         subprocess.run([str(exe), str(HERE.parent/'msl/mcsm_deflate.metal'), str(tmp/'page'),
-                        str(tmp/'expected'), str(start%PAGE), str(start//PAGE), str(physical_offset)], check=True,
+                        str(tmp/'expected'), str(start%PAGE), str(start//PAGE), str(physical_offset), *dimensions], check=True,
                        env=dict(os.environ, MTL_DEBUG_LAYER='1'))
 
 
