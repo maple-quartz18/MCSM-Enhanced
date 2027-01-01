@@ -98,14 +98,25 @@ static int mc_prepare(int k, id<MTLTexture> c) {
         if (mc_temporal()) {
         MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
         d.inputWidth = c.width; d.inputHeight = c.height;
-        d.outputWidth = c.width * 2; d.outputHeight = c.height * 2;
+        const char *output4k = getenv("DM_MCSM_TEMPORAL_4K");
+        bool test4k = output4k && !strcmp(output4k, "1");
+        d.outputWidth = c.width * (test4k ? 3 : 2);
+        d.outputHeight = c.height * (test4k ? 3 : 2);
         d.colorTextureFormat = d.outputTextureFormat = c.pixelFormat;
         d.depthTextureFormat = MTLPixelFormatR32Float; d.motionTextureFormat = MTLPixelFormatRG16Float;
         d.requiresSynchronousInitialization = YES;
         d.reactiveMaskTextureEnabled=YES;
         d.reactiveMaskTextureFormat=MTLPixelFormatR8Unorm;
         mc_sc = [d newTemporalScalerWithDevice:g_dev compiler:g_fi_comp];
+        if (test4k && (!mc_sc || (mc_sc.colorTextureUsage & ~c.usage))) {
+            MLOG("MCSM: 4K Temporal unavailable, trying 1440p");
+            d.outputWidth = c.width * 2; d.outputHeight = c.height * 2;
+            mc_sc = [d newTemporalScalerWithDevice:g_dev compiler:g_fi_comp];
+        }
         if (!mc_sc || (mc_sc.colorTextureUsage & ~c.usage)) return 0;
+        MLOG("MCSM: MTL4FXTemporalScaler %lux%lu -> %lux%lu",
+             (unsigned long)c.width, (unsigned long)c.height,
+             (unsigned long)mc_sc.outputWidth, (unsigned long)mc_sc.outputHeight);
         }
         mc_failed = 0;
     }
@@ -130,9 +141,9 @@ static int mc_prepare(int k, id<MTLTexture> c) {
         if (!mc_slots[k].args || !mc_slots[k].camera || !mc_slots[k].stats) { mc_failed=1; return 0; }
         id<MTLTexture> surfaces[4];
         for (int j=0;j<4;j++) {
-            int scale=j>=3 && mc_temporal()?2:1;
+            bool output = j == 3 && mc_temporal();
             MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:j==2?MTLPixelFormatR8Unorm:c.pixelFormat
-                width:c.width*scale height:c.height*scale mipmapped:NO];
+                width:output ? mc_sc.outputWidth : c.width height:output ? mc_sc.outputHeight : c.height mipmapped:NO];
             td.storageMode=MTLStorageModePrivate;
             td.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
             if (j==0) td.usage|=MTLTextureUsageRenderTarget|mc_sc.colorTextureUsage;
