@@ -127,6 +127,72 @@ static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabil
 }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
 static _Atomic int g_has_window, g_fs_entering, g_fs_exiting;   // live Mac window and active native fullscreen transitions (for oe::ExecuteProgram hand-over)
+// Only the 4K Temporal test requests Quartz ownership of the game display.
+static _Atomic CGDirectDisplayID g_test_display;
+static NSInteger g_test_window_level;
+
+int front_mcsm_display_exclusive(void) {
+    return atomic_load(&g_test_display) != kCGNullDirectDisplay;
+}
+
+static void test_display_release_at_exit(void) {
+    CGDirectDisplayID display = atomic_exchange(&g_test_display, kCGNullDirectDisplay);
+    if (display != kCGNullDirectDisplay) CGDisplayRelease(display);
+}
+
+static void test_display_release(NSWindow *win) {
+    if (!front_mcsm_display_exclusive()) return;
+    test_display_release_at_exit();
+    win.level = g_test_window_level;
+}
+
+static BOOL test_display_requested(void) {
+    const char *test = getenv("DM_MCSM_TEMPORAL_4K");
+    const char *upscale = getenv("DM_PRESENT_UPSCALE");
+    return test && !strcmp(test, "1") && upscale && !strcmp(upscale, "temporal") &&
+        DM_GAME_MCSM_SCENE_MOTION;
+}
+
+static CGDirectDisplayID g_test_failed_display;
+
+static void test_display_warn(NSWindow *win, CGError error) {
+    NSAlert *alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = @"Could not enter exclusive fullscreen";
+    alert.informativeText = [NSString stringWithFormat:
+        @"macOS could not capture this display (error %d). The 4K Temporal test is paused. "
+        @"Dismiss this warning and press Command–Option–F to retry exclusive fullscreen.", error];
+    [alert addButtonWithTitle:@"OK"];
+    [alert beginSheetModalForWindow:win completionHandler:nil];
+}
+
+static void test_display_sync(NSWindow *win) {
+    if (!test_display_requested()) return;
+
+    CGDirectDisplayID display = [win.screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    CGSize size = g_layer.drawableSize;
+    BOOL eligible = g_fullscreen && !g_fs_exiting && NSApp.isActive &&
+        display != kCGNullDirectDisplay && size.width == 3840 && size.height == 2160;
+    if (eligible && atomic_load(&g_test_display) == display) return;
+    test_display_release(win);
+    if (!eligible || win.attachedSheet || display == g_test_failed_display) return;
+
+    CGError result = CGDisplayCaptureWithOptions(display, kCGCaptureNoFill);
+    if (result != kCGErrorSuccess) {
+        g_test_failed_display = display;
+        LOG("front end: exclusive display capture failed (%d); 4K Temporal test suspended", result);
+        test_display_warn(win, result);
+        return;
+    }
+    static int registered;
+    if (!registered) { atexit(test_display_release_at_exit); registered = 1; }
+    g_test_window_level = win.level;
+    win.level = MAX(win.level, (NSInteger)CGShieldingWindowLevel() + 1);
+    g_test_failed_display = kCGNullDirectDisplay;
+    atomic_store(&g_test_display, display);
+    LOG("front end: exclusive display captured (%u) for 4K Temporal test", display);
+}
+
 // Workaround for a macOS Direct-to-Display scanout artifact (GitHub issue #1821: a flickering purple/pink horizontal
 // band across the top of the picture in native fullscreen on mirrored HDMI displays on M4 Pro / M5 Pro). Setting
 // g_layer.opaque = NO opts the layer into WindowServer compositing while keeping native fullscreen. Scoped to
@@ -2749,6 +2815,17 @@ void front_run(void (*guest)(void)) {
                 if (key_code_modifier(e.keyCode) && key_code_bindable(e.keyCode) && !(down && (e.modifierFlags & NSEventModifierFlagCommand))) on_key(e, down);
                 return e;   // the window and the menus still see the modifiers
             }
+            NSEventModifierFlags modifiers = e.modifierFlags &
+                (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift);
+            if (e.type == NSEventTypeKeyDown && modifiers == (NSEventModifierFlagCommand | NSEventModifierFlagOption) &&
+                [e.charactersIgnoringModifiers.lowercaseString isEqualToString:@"f"] && test_display_requested()) {
+                if (!e.isARepeat && !win.attachedSheet) {
+                    g_test_failed_display = kCGNullDirectDisplay;
+                    if (g_fullscreen) test_display_sync(win);
+                    else if (!g_fs_entering && !g_fs_exiting && !g_fs_starting) [win toggleFullScreen:nil];
+                }
+                return nil;
+            }
             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
             if (e.type == NSEventTypeKeyDown && fn_shortcut(e)) return e;   // fn (Globe) + a letter is the system's (fn+F full screen, GitHub issue #873), not the game's F
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
@@ -2759,13 +2836,15 @@ void front_run(void (*guest)(void)) {
         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
-        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); test_display_sync(win); dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); test_display_sync(win); }];
         // Refit even if AppKit kept the view size and backing scale across a fullscreen or screen change.
         [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_entering, 1); layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 1); dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_entering, 0); screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 1); test_display_release(win); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_entering, 0); screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; test_display_sync(win); dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
         [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; atomic_store(&g_fs_exiting, 0); g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; test_display_release(win); }];
+        [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; test_display_sync(win); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);

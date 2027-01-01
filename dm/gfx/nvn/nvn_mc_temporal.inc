@@ -60,6 +60,13 @@ static id<MTL4FXFrameInterpolator> mc_interpolator(int k, int pk) {
     }
     return mc_fi;
 }
+__attribute__((weak)) int front_mcsm_display_exclusive(void) { return 0; }
+
+static bool mc_test4k_requested(void) {
+    const char *value = getenv("DM_MCSM_TEMPORAL_4K");
+    return value && !strcmp(value, "1");
+}
+
 static int mc_has_depth(id<MTLTexture> c) {
     if (!mc_camera_valid || !mc_depth || mc_depth_frame != atomic_load(&g_cur_frame) ||
         c.pixelFormat != MTLPixelFormatRGBA8Unorm || c.width != 1280 || c.height != 720 ||
@@ -98,8 +105,7 @@ static int mc_prepare(int k, id<MTLTexture> c) {
         if (mc_temporal()) {
         MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
         d.inputWidth = c.width; d.inputHeight = c.height;
-        const char *output4k = getenv("DM_MCSM_TEMPORAL_4K");
-        bool test4k = output4k && !strcmp(output4k, "1");
+        bool test4k = mc_test4k_requested();
         d.outputWidth = c.width * (test4k ? 3 : 2);
         d.outputHeight = c.height * (test4k ? 3 : 2);
         d.colorTextureFormat = d.outputTextureFormat = c.pixelFormat;
@@ -257,6 +263,14 @@ static void mc_encode(id<MTL4CommandBuffer> cb, int k, int pk, id<MTLTexture> co
 
 static void mc_render(id<MTL4CommandBuffer> cb,int k,int pk,double period,int synth) {
     mc_slots[k].valid=0;
+    if (mc_temporal() && mc_test4k_requested()) {
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
+        CGSize size = layer ? layer.drawableSize : CGSizeZero;
+        if (!front_mcsm_display_exclusive() || !front_fullscreen() || size.width != 3840 || size.height != 2160) {
+            if (mc_active) MLOG("MCSM: 4K Temporal test suspended without exclusive 3840x2160 fullscreen");
+            mc_active=0; g_fg_warm=0; return;
+        }
+    }
     if (!mc_has_depth(g_snap[k].tex)) {
         if (mc_active) MLOG("MCSM: missing camera/depth, real frames only");
         mc_active=0; g_fg_warm=0; return;
