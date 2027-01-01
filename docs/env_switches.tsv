@@ -145,6 +145,8 @@ DM_MCSM_DIRECT_GPU	diagnostic	Enabled for the verified first-season build. Set t
 DM_MCSM_DIRECT_GPU_TEST_FAIL	test	Unset by default. Set to 1 to reject the finished texture batch and exercise CPU recovery from the same compressed read.
 DM_MCSM_GPU_INFLATE	diagnostic	Enabled on the verified first-season build. Set to 0 to disable both the complete-page GPU decoder and the batched texture job.
 DM_MCSM_GPU_INFLATE_TEST_FAIL	test	Unset by default. Set to 1 to simulate GPU decode failure and check CPU recovery.
+DM_MCSM_DEFLATE_BACKEND	player	Set to `metal4` to submit the verified page decoder and container batch through a Metal 4 queue. `classic` or unset uses the classic Metal queue.
+DM_MCSM_GATHER_BACKEND	player	Set to `metal4` to submit the verified single-level BC1 gather through a Metal 4 queue. `classic` or unset uses the classic Metal queue.
 DM_MCSM_GPU_INFLATE_TRACE	diagnostic	Unset by default. Set to 1 to trace verified page identities, output ranges and first texture writes.
 DM_MCSM_GPU_PAGE_DISABLE	diagnostic	Unset by default. Set to 1 to exercise streaming tinfl without the page and texture shortcuts.
 DM_MCSM_INTERRUPT_PHASE	diagnostic	Unset by default. With DM_MCSM_LIFECYCLE_TRACE, use observe, before or after for the selected chapter request. On the verified Season One build, send mcsm-menu-arm through DM_CTL to arm menu-observe or menu before opening Main Menu confirmation. Menu holds one worker for two seconds. In scene-observe mode, the same command starts request-scoped parent signal tracing without a hold.
@@ -153,7 +155,8 @@ DM_MCSM_MOTION_BLUR	switch	Minecraft: Story Mode 1.0.0 motion blur override: `0`
 DM_MCSM_TEMPORAL_4K	player	Mac Minecraft: Story Mode test. With Temporal selected, `1` requests 3840×2160 reconstruction and interpolation output only in 3840×2160 fullscreen with exclusive display capture. The test suspends both in a window; `0` defaults to 2560×1440.
 DM_MCSM_RESOURCE_RESULT_FAIL_TEST	test	Test builds with DM_MCSM_RESOURCE_RESULT_TEST only. Set to 1 to inject one failed page-44 result. Leave unset for normal runs.
 DM_MCSM_RESOURCE_TRACE	diagnostic	`1` enables bounded MCSM resource, async-job, result-store, filtered signal/release and destructor tracing for the verified main build. Defaults to 500 events per point; `DM_PROBE_LIMIT` overrides.
-DM_MCSM_TEXTURE_TRACE	diagnostic	Unset by default. Set to 1 to trace first-season texture requests, completion and NVN writes and compare the original lock before and after delivery.
+DM_MCSM_TEXTURE_TIMING	diagnostic	Set to 1 to enable per-stage timings for known compressed pages and first single-level BC1 upload candidates. Apply the same setting to both runs for an A/B comparison.
+DM_MCSM_TEXTURE_TRACE	diagnostic	Unset by default. Set to 1 to trace first-season texture requests, completion, NVN writes, and build-matched guest scene lifecycle events.
 DM_MCSM_TINFL_HOST	diagnostic	`0` keeps the guest tinfl implementation even when entry interception is enabled; backend is selected once at startup.
 DM_MCSM_TINFL_SHADOW	diagnostic	Unset by default. Set to 1 with DM_MCSM_TINFL_HOST=0 to compare the independent decoder with the guest complete-page caller.
 DM_MCSM_TINFL_TAKEOVER	diagnostic	`0` disables the MCSM build-verified tinfl entry takeover; defaults on for the supported build after a startup compatibility self-test.

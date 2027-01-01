@@ -401,6 +401,8 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
 | Final upscale filter (Minecraft: Story Mode on Mac) | `DM_PRESENT_FILTER` | `bilinear`, `bicubic`, `lanczos2` |
 | 4K Temporal output (Mac Minecraft: Story Mode, Command–Option–F retries exclusive fullscreen) | `DM_MCSM_TEMPORAL_4K` | `0`, `1` |
+| Metal 4 texture decompression (test, Minecraft: Story Mode on Mac) | `DM_MCSM_DEFLATE_BACKEND` | `classic`, `metal4` |
+| Metal 4 texture gathering (test, Minecraft: Story Mode on Mac) | `DM_MCSM_GATHER_BACKEND` | `classic`, `metal4` |
 | Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
 | HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR |
 | Texture filtering (Mac, NVN) | `DM_NVN_ANISO` | `0` game default, or `2` to `16` |
