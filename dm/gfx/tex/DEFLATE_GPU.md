@@ -89,7 +89,8 @@ python3 scripts/mcsm_texture_manifest.py "$romfs" \
     dm/gfx/tex/mcsm_deflate_allowlist.h \
     --additional dm/games/010059C002AC2000/research/episode1-bc1-mip-evidence.json \
     --additional dm/games/010059C002AC2000/research/episode5-torch-mip-evidence.json \
-    --additional dm/games/010059C002AC2000/research/episode5-foliage-mip-evidence.json
+    --additional dm/games/010059C002AC2000/research/episode5-foliage-mip-evidence.json \
+    --additional dm/games/010059C002AC2000/research/episode5-next-bc1-candidates.json
 ```
 
 The readback test uses the production page decoder and chapter gather. Run it once for the painting and once with `--texture skM0_chicken`. It also checks that a changed mip and a forced GPU failure reject the cached upload.
@@ -109,7 +110,7 @@ On M6, the two Episode 1 groups completed through the original callback with the
 A forced recovery run used the same compressed reads and restored the original aggregate buffers. The game's original callback copied the recovered bytes, and the five live chicken mip levels matched again. Texture tracing records submission-to-worker, decode/validation, gather and the enclosing Metal upload batch timing.
 
 
-The Episode 5 shortlist has a separate offline Metal suite. It builds a
+The six additional Episode 5 textures have a separate offline Metal suite. It builds a
 temporary manifest, decodes the supplied archive pages with the production
 decoder, and compares private-texture readback with CPU-decoded payloads.
 It exercises missing pages, a stale replacement, and shared-page retirement.
@@ -158,3 +159,31 @@ final copy into the texture.
 DM_MCSM_DEFLATE_BACKEND=metal4 DM_MCSM_GATHER_BACKEND=metal4 \
     python3 dm/gfx/tests/test_mcsm_mip_upload.py "$romfs" --candidate-suite
 ```
+
+### Experimental asynchronous torch handoff
+
+Set `DM_MCSM_ASYNC_GATHER=1` together with
+`DM_MCSM_GATHER_BACKEND=metal4` to enable the Episode 5 torch prototype.
+The exact archive layout, dimensions and digest gate the producer.
+The existing synchronous paths remain available when submission cannot
+reserve the asynchronous slot or locate the cached page.
+
+The producer owns the decoded page and a copy of the verified linear
+snapshot through compute completion. Its feedback handler validates
+the GPU staging bytes and copies the snapshot into the same shared
+buffer if compute failed or produced different bytes. Only then does
+it signal the shared event. The NVN upload queue waits on that event
+immediately before committing the dependent batch. The upload retains
+its own staging reference and event through completion. The submission
+thread does not wait for the gather in this path. The CPU feedback
+verification remains, and guest-visible reads still wait for their data.
+
+```sh
+python3 dm/gfx/tests/test_mcsm_mip_upload.py "$romfs" --async-torch
+```
+
+The test holds the event before publication, verifies the independent
+Metal 4 upload cannot finish, and checks private texture readback for
+both successful GPU gather and CPU snapshot recovery. The
+`DM_MCSM_ASYNC_GATHER_TEST_FAIL=1` diagnostic selects recovery without
+changing the source or uploading bytes before the event.

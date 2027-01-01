@@ -18,6 +18,7 @@ WRITE = re.compile(
     r'(\d+)x(\d+) bytes=(\d+) sha256=([0-9a-f]{64}) src=\S+ call=(\S+) ns=(\d+)$')
 UPLOAD = re.compile(r'MCSM direct GPU: verified (?:single-level BC1 staging|GPU staging) -> '
                     r'Metal texture ser=(\d+)(?: bytes=(\d+)| source=(\w+) offset=(\d+))$')
+ASYNC = re.compile(r'MCSM async BC1 (queued|ready): ser=(\d+) bytes=(\d+)(?: result=(gpu_verified|cpu_snapshot))?$')
 READBACK = re.compile(r'\[texraw\] ser=(\d+) level (\d+) (\d+)x(\d+) format (\d+) type \d+ → (.+); first bytes ')
 PASS = re.compile(r'^\[pass\] F(\d+) ([RD]) (\d+)(?: st(\d+) ser=(\d+))?(?: |$)')
 # MTLPixelFormat values for the compressed formats tracked by the manifest.
@@ -111,6 +112,7 @@ def build_report(lines, manifests=(), readback_dir=None, scene_filter=None, arch
     active, textures = {}, {}
     scenes, uploads, references = [], [], []
     timings = {'page': [], 'texture': []}
+    async_events = []
     writes_by_serial = defaultdict(dict)
     draws = set()
     for number, line in enumerate(lines, 1):
@@ -149,6 +151,11 @@ def build_report(lines, manifests=(), readback_dir=None, scene_filter=None, arch
             uploads.append({'serial': serial, 'line': number, 'write_line': write_line,
                             'source': source or 'single_level_bc1_gather',
                             'bytes': int(size) if size else None, 'staging_offset': int(offset) if offset else None})
+        elif match := ASYNC.search(line):
+            event, serial, size, result = match.groups()
+            serial = int(serial)
+            async_events.append({'event': event, 'result': result, 'line': number, 'serial': serial,
+                                 'bytes': int(size), 'write_line': writes_by_serial[serial].get((0, 0))})
         elif match := READBACK.search(line):
             serial, mip, width, height, fmt, path = match.groups()
             key = writes_by_serial[int(serial)].get((int(mip), 0))
@@ -218,6 +225,7 @@ def build_report(lines, manifests=(), readback_dir=None, scene_filter=None, arch
                 'repeated_page_attempts_by_manifest_index': {key: n for key, n in sorted(pages.items()) if n > 1},
             },
             'gpu_uploads': [u for u in uploads if scene_filter is None or u['write_line'] in selected_lines],
+            'async_upload_events': [e for e in async_events if scene_filter is None or e['write_line'] in selected_lines],
             'unpaired_gpu_uploads': sum(u['write_line'] is None for u in uploads)}
 
 

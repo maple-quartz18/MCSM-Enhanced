@@ -103,7 +103,12 @@ def main():
     rows = [row for path in (EVIDENCE, *EPISODE5_EVIDENCE) for row in json.loads(path.read_text())]
     p.add_argument('--texture', default='obj_paintingOrderStoneA', choices=sorted({row['name'] for row in rows}))
     p.add_argument('--candidate-suite', action='store_true', help='test the offline Episode 5 shortlist')
+    p.add_argument('--async-torch', action='store_true', help='verify the Metal 4 async torch handoff and recovery')
     args = p.parse_args()
+    if args.async_torch and args.candidate_suite:
+        p.error('--async-torch and --candidate-suite are separate tests')
+    if args.async_torch:
+        args.texture = 'obj_torchesJungleFortressNight_000'
     if args.candidate_suite:
         verify_candidates(args.romfs)
         return
@@ -133,11 +138,15 @@ def main():
         (tmp/'page').write_bytes(packed)
         (tmp/'expected').write_bytes(expected)
         exe = tmp/'readback'
-        compile_readback(exe, HERE.parent/'tex/mcsm_gpu_deflate.m')
+        options = ('-DDM_MCSM_PAGE_CACHE_TEST',) if args.async_torch else ()
+        compile_readback(exe, HERE.parent/'tex/mcsm_gpu_deflate.m', options)
+        env = dict(os.environ, MTL_DEBUG_LAYER='1')
+        if args.async_torch:
+            env.update(DM_MCSM_ASYNC_GATHER='1', DM_MCSM_DEFLATE_BACKEND='metal4', DM_MCSM_GATHER_BACKEND='metal4')
         dimensions = [str(evidence[0][axis]) for axis in ('width', 'height')] if len(evidence) == 1 else []
         subprocess.run([str(exe), str(HERE.parent/'msl/mcsm_deflate.metal'), str(tmp/'page'),
                         str(tmp/'expected'), str(start%PAGE), str(start//PAGE), str(physical_offset), *dimensions], check=True,
-                       env=dict(os.environ, MTL_DEBUG_LAYER='1'))
+                       env=env)
 
 
 if __name__ == '__main__':

@@ -50,3 +50,9 @@ const char *dm_mcsm_gather_disabled_reason(void);
 void *dm_mcsm_single_bc1_gather_timed(const uint8_t *expected, size_t len, unsigned width, unsigned height,
                                      dm_mcsm_texture_timing *timing);
 void *dm_mcsm_single_bc1_gather(const uint8_t *expected, size_t len, unsigned width, unsigned height);
+
+// Both Metal objects are returned retained. The consumer must wait for
+// ready_event value 1 before reading the staging buffer.
+typedef struct { void *buffer, *ready_event; } dm_mcsm_async_upload;
+dm_mcsm_async_upload dm_mcsm_torch_gather_async(const uint8_t *expected, size_t len, unsigned width,
+                                                unsigned height, uint64_t serial);

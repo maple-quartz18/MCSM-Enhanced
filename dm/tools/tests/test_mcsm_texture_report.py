@@ -39,6 +39,8 @@ class TextureReportTest(unittest.TestCase):
             'MCSM scene trace: ns=10 event=scene_registered frame=1 scene="world.scene"',
             f'MCSM subresource: serial=9 fmt=0x42 levels=1 mip=0 layer=0 8x8 bytes=32 sha256={digest} src=0x4 call=main+0x1 ns=20',
             'MCSM direct GPU: verified single-level BC1 staging -> Metal texture ser=9 bytes=32',
+            'MCSM async BC1 ready: ser=9 bytes=32 result=cpu_snapshot',
+            'MCSM async BC1 queued: ser=9 bytes=32',
             '[pass] F2 R 30 st1 ser=9',
             '[pass] F2 R 30 st1 ser=9',
             '[pass] F2 D 30 prim=4',
@@ -62,6 +64,9 @@ class TextureReportTest(unittest.TestCase):
             self.assertEqual(texture['readbacks'][0]['status'], 'matches_write')
             self.assertEqual([a['pages'] for a in texture['archives']], [[0, 1], [0, 1]])
             self.assertEqual(report['gpu_uploads'][0]['write_line'], texture['line'])
+            async_ready, async_queued = report['async_upload_events']
+            self.assertEqual((async_ready['result'], async_queued['event']), ('cpu_snapshot', 'queued'))
+            self.assertEqual(async_ready['write_line'], texture['line'])
             path.write_bytes(b'8 8 130 128\n' + bytes([255]) + payload[1:])
             changed = build_report(lines, [row], path.parent)['textures'][0]
             self.assertEqual(changed['readbacks'][0]['status'], 'mismatch')

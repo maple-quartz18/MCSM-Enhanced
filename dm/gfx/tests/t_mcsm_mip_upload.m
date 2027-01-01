@@ -91,6 +91,76 @@ int dm_mcsm_test_page_publish(unsigned, const uint8_t *);
 unsigned dm_mcsm_test_page_count(void);
 void dm_mcsm_test_page_clear(void);
 
+void dm_mcsm_test_gather_gate_install(void);
+int dm_mcsm_test_gather_gate_wait(void);
+void dm_mcsm_test_gather_gate_continue(void);
+void dm_mcsm_test_gather_gate_reset(void);
+
+static void verify_torch_event(id<MTLDevice> dev, NSData *packed, NSData *expected, BOOL forced) {
+    const uint32_t page_size = 65536;
+    const unsigned width = 168, height = 52;
+    const size_t pitch = width / 4 * 8, len = pitch * (height / 4);
+    uint8_t *page = malloc(page_size);
+    assert(page && expected.length == len);
+    dm_mcsm_test_page_clear();
+    assert(dm_mcsm_deflate_page(page, &page_size, packed.bytes, (uint32_t)packed.length));
+    free(page);
+    if (forced) setenv("DM_MCSM_ASYNC_GATHER_TEST_FAIL", "1", 1);
+    dm_mcsm_test_gather_gate_install();
+    dm_mcsm_async_upload upload = dm_mcsm_torch_gather_async(expected.bytes, len, width, height, forced ? 2 : 1);
+    id<MTLBuffer> source = CFBridgingRelease(upload.buffer);
+    id<MTLSharedEvent> ready = CFBridgingRelease(upload.ready_event);
+    assert(source && ready && dm_mcsm_test_gather_gate_wait());
+    assert(ready.signaledValue == 0);
+    dm_mcsm_async_upload busy = dm_mcsm_torch_gather_async(expected.bytes, len, width, height, 3);
+    assert(!busy.buffer && !busy.ready_event);
+
+    id<MTL4CommandQueue> queue = [dev newMTL4CommandQueue];
+    id<MTL4CommandAllocator> allocator = [dev newCommandAllocator];
+    id<MTL4CommandBuffer> command = [dev newCommandBuffer];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+        width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> texture = [dev newTextureWithDescriptor:desc];
+    id<MTLBuffer> readback = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    MTLResidencySetDescriptor *res_desc = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> residency = [dev newResidencySetWithDescriptor:res_desc error:nil];
+    assert(queue && allocator && command && texture && readback && residency);
+    [residency addAllocation:source];
+    [residency addAllocation:texture];
+    [residency addAllocation:readback];
+    [residency commit];
+    [command beginCommandBufferWithAllocator:allocator];
+    [command useResidencySet:residency];
+    id<MTL4ComputeCommandEncoder> blit = [command computeCommandEncoder];
+    assert(blit);
+    MTLSize size = MTLSizeMake(width,height,1);
+    MTLOrigin origin = MTLOriginMake(0,0,0);
+    [blit copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:len
+               sourceSize:size toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:origin];
+    [blit barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:len];
+    [blit endEncoding];
+    [command endCommandBuffer];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        ok = feedback.error == nil;
+        dispatch_semaphore_signal(done);
+    }];
+    [queue waitForEvent:ready value:1];
+    [queue commit:&command count:1 options:options];
+    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC * 10)) != 0);
+    dm_mcsm_test_gather_gate_continue();
+    assert(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC * 5)));
+    assert(ok && !memcmp(expected.bytes, readback.contents, len));
+    dm_mcsm_test_gather_gate_reset();
+    unsetenv("DM_MCSM_ASYNC_GATHER_TEST_FAIL");
+    printf("Async Metal 4 torch: %s held until event and matched %zu bytes\n", forced ? "CPU recovery" : "GPU gather", len);
+}
+
 static void decode_candidate_page(NSString *path) {
     const uint32_t size = 65536;
     NSData *packed = [NSData dataWithContentsOfFile:path];
@@ -212,6 +282,13 @@ int main(int argc, const char **argv) {
         assert(dm_mcsm_deflate_prepare());
         dm_mcsm_deflate_set_original((void *)unexpected_cpu);
         if (argc == 9) {
+#if defined(DM_MCSM_PAGE_CACHE_TEST)
+            if (getenv("DM_MCSM_ASYNC_GATHER")) {
+                verify_torch_event(dev, packed, expected, NO);
+                verify_torch_event(dev, packed, expected, YES);
+                return 0;
+            }
+#endif
             verify_single(dev, packed, expected, offset, (unsigned)strtoul(argv[7], NULL, 10), (unsigned)strtoul(argv[8], NULL, 10));
             return 0;
         }

@@ -8311,6 +8311,7 @@ static NSMutableArray *g_up_texs, *g_up_views;   // Targets and temporary intege
 static id<MTLBuffer> g_up_block;
 static size_t g_up_block_off, g_up_block_size;
 static NSMutableArray *g_up_keep;
+static NSMutableArray<id<MTLSharedEvent>> *g_up_readiness;
 static uint64_t g_up_chapter_trace_serial;
 // Limit overflow staging per batch. The three upload slots bound in-flight
 // batches through staging retirement; up_begin publishes queued commits before waiting for a slot. A single
@@ -8357,6 +8358,7 @@ static void up_flush(void) {
     // Only this upload batch uses its overflow staging. Retire it on upload
     // completion, even when the main rendering submission is still being built.
     NSMutableArray *staging = g_up_keep;
+    NSArray<id<MTLSharedEvent>> *readiness = g_up_readiness; g_up_readiness = nil;
     if (g_up_block && !up_retained(g_up_block, slot)) [staging addObject:g_up_block];
     NSMutableArray *views = g_up_views; g_up_views = nil;
     g_up_keep = nil; g_up_block = nil;
@@ -8369,6 +8371,8 @@ static void up_flush(void) {
     g_up_chapter_trace_serial = 0;
     atomic_fetch_add(&g_up_pending, 1);
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+        __attribute__((objc_precise_lifetime)) NSArray *events = readiness;
+        (void)events;
         if (f.error) { MLOG("[RED] upload command buffer execution error: %s", f.error.description.UTF8String); res_top_once(f.error); gpu_lost_check(f.error, "upload"); }
         if (f.error || fake_lost) {
             atomic_fetch_add(&g_up_lost_gen, 1);
@@ -8400,7 +8404,7 @@ static void up_flush(void) {
     }];
     res_commit();
     cb_end(cb, nil);
-    rec_commit_upload(cb, o);
+    rec_commit_upload(cb, o, readiness);
     // Outside a submission nothing else hands the encode thread its current block until the next submission, so a batch flushed on the spot stayed a record and every wait for it
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
     if (!g_cb) rec_publish();
@@ -9155,8 +9159,18 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             uint8_t *snapshot = malloc(total);
             int valid = snapshot && !nvn_deswizzle(&t->d, 0, 0, t->mem, snapshot, pitch);
             if (timed) prepared = now_ns();
-            if (valid) buffer = dm_mcsm_single_bc1_gather_timed(snapshot, total, t->d.width, t->d.height,
-                                                               timed ? &timing : NULL);
+            dm_mcsm_async_upload async = {0};
+            if (valid) {
+                async = dm_mcsm_torch_gather_async(snapshot, total, t->d.width, t->d.height, t->serial);
+                if (async.buffer) {
+                    buffer = async.buffer;
+                    timing.result = "async_queued";
+                    timing.backend = "metal4_async";
+                } else {
+                    buffer = dm_mcsm_single_bc1_gather_timed(snapshot, total, t->d.width, t->d.height,
+                                                            timed ? &timing : NULL);
+                }
+            }
             free(snapshot);
             if (buffer) {
                 uint64_t enqueue_start = timed ? now_ns() : 0;
@@ -9167,8 +9181,14 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 up_blit_add(staging, 0, pitch, total, MTLSizeMake(t->d.width, t->d.height, 1), mt, 0, 0);
                 [g_up_texs addObject:mt];
                 if (timed) queued = now_ns() - enqueue_start;
-                MLOG("MCSM direct GPU: verified single-level BC1 staging -> Metal texture ser=%llu bytes=%zu",
-                     (unsigned long long)t->serial, total);
+                if (async.ready_event) {
+                    if (!g_up_readiness) g_up_readiness = [NSMutableArray array];
+                    [g_up_readiness addObject:CFBridgingRelease(async.ready_event)];
+                    MLOG("MCSM async BC1 queued: ser=%llu bytes=%zu", (unsigned long long)t->serial, total);
+                } else {
+                    MLOG("MCSM direct GPU: verified single-level BC1 staging -> Metal texture ser=%llu bytes=%zu",
+                         (unsigned long long)t->serial, total);
+                }
                 if (!g_cb) up_flush();
             }
         }

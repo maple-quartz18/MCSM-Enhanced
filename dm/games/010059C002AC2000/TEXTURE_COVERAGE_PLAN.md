@@ -50,10 +50,19 @@ adapter should follow the layout and ownership evidence for that candidate.
 - [x] Validate state boundaries in the system trace from an enhanced-app
   virtual-controller run. `metalperftrace` lists the two scene states,
   the independent progress state, and the effective graphics domain.
-- [ ] Visually confirm the state labels in Metal Performance HUD and
-  Instruments, and capture the Apple-interpolated graphics state while
-  the drawable is visible on a matching 120 Hz link. Native desktop
-  discovery timed out, so the trace was inspected with `metalperftrace`.
+- [x] Exercise both installed Metal 4 launcher entries with the shared
+  LauncherModel and an isolated preferences suite. Separate processes
+  saved and reopened each of the four backend combinations. Both choices
+  resolve independently, and resetting them yields classic/classic.
+- [x] Verify Apple interpolation and 1440p Temporal during Episode 5
+  gameplay on the visible 120 Hz display. The system trace recorded the
+  interpolated graphics state after Jungle Fortress at Night loaded.
+  A separate 14-second gameplay sample averaged 115.8 FPS on the
+  3840×2160 presentation layer and recorded 817 Temporal scaling and
+  814 frame interpolation operations.
+- [ ] Visually confirm both launcher switches and the state labels in the
+  Metal Performance HUD and Instruments. The native UI connection failed
+  to start, so the system trace was inspected with `metalperftrace`.
 - [x] Confirm one new gameplay texture using a captured draw.
   `obj_torchesJungleFortressNight_000.d3dtx` matched NVN serial 1019 in
   the first Episode 5 run and 1024 after an isolated-save replay. In
@@ -129,10 +138,28 @@ adapter should follow the layout and ownership evidence for that candidate.
   contention in the replay. The torch and both bushes used Metal 4
   gather, appeared in draw references, and matched all 11352 bytes
   on GPU readback. Keep the two backends opt-in for paired measurement.
-- [ ] Measure queue contention and compare both backends in paired
-  gameplay. Keep waits that protect guest-visible bytes. Evaluate an
-  event-linked GPU-only gather-to-upload handoff with verified fallback
-  and batch retirement before removing the gather completion wait.
+- [x] Sample all four backend combinations on the same Episode 5 route.
+  Each fresh process used the same signed host, isolated save copy, and
+  timing switches. Run order was classic/classic, Metal 4/Metal 4,
+  Metal 4/classic, and classic/Metal 4. The menu exit to first
+  in-scene camera cut measured 23.505, 23.404, 23.484, and 23.483 s.
+  Each interval had 24 successful known-page calls and nine successful
+  gathers for 325720 bytes, with no recorded fallback in that cohort.
+  The display was asleep, so presented-frame metrics were excluded.
+  There is one observation per combination, with caches left in place.
+- [x] Prototype the event-gated gather-to-upload handoff on the
+  verified torch. The compute completion verifies the staging buffer or
+  populates it from the retained snapshot before signaling the event.
+  The NVN upload batch waits on the queue. Metal API Validation
+  confirmed that withholding the event blocked the consumer and that
+  both normal and CPU-recovery readbacks matched. Two isolated-save
+  gameplay runs also used the gated NVN batch: natural GPU verification
+  and forced CPU snapshot recovery both uploaded serial 1022, appeared
+  in fragment draw references, and matched the archive's 4368 bytes on
+  readback. Neither gather recorded a submission-thread wait.
+- [ ] Compare asynchronous and synchronous staging in paired gameplay
+  before broadening the opt-in prototype beyond the verified torch.
+  Guest-visible operations retain their existing waits.
 
 ### Next Episode 5 cohort
 
@@ -151,9 +178,11 @@ adapter should follow the layout and ownership evidence for that candidate.
   forced failure also rejected the gather. Republishing the correct page
   restored the path. A batch decoded shared page 4030 once, uploaded
   tree G first, and then uploaded tree H successfully.
-- [ ] Validate the shortlist in a live game build before promoting it
-  to the production allowlist. The offline suite generates a temporary
-  candidate table and leaves the installed app untouched.
+- [x] Validate and promote the six Episode 5 textures. An isolated-save
+  replay entered Jungle Fortress at Night and uploaded all six through
+  Metal 4 gather without a candidate fallback. Frame 2306 pass 24399
+  referenced all six. The GPU readbacks matched 314368 bytes from the
+  mounted archive. Promote the exact manifest compiled into the tested host.
 
 ## 1. Capture a gameplay route and select one candidate
 

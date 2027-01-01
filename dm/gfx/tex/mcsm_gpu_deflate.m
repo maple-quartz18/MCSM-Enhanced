@@ -723,16 +723,18 @@ void *dm_mcsm_gather_take(void *ticket,const uint8_t *expected,size_t len) {
 
 // Bounded Metal 4 slots reserve gather capacity separately from DEFLATE. Plain C
 // dispatch records carry GPU addresses and grid dimensions to the encoder.
-enum { MCSM_M4_PARAM_STRIDE = 256, MCSM_M4_GATHER_SLOT = 0, MCSM_M4_SLOTS = 4 };
+enum { MCSM_M4_PARAM_STRIDE = 256, MCSM_M4_GATHER_SLOT = 0,
+       MCSM_M4_ASYNC_SLOT = 4, MCSM_M4_SLOTS = 5 };
 typedef struct {
     MTLGPUAddress addresses[5];
     unsigned threads, group;
 } mcsm_m4_dispatch;
-static pthread_mutex_t m4_locks[MCSM_M4_SLOTS] = {
+static pthread_mutex_t m4_locks[MCSM_M4_ASYNC_SLOT] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
 };
 static id<MTL4CommandQueue> m4_queue;
+static dispatch_semaphore_t m4_async_slot;
 static id<MTL4CommandAllocator> m4_allocator[MCSM_M4_SLOTS];
 static id<MTL4CommandBuffer> m4_cb[MCSM_M4_SLOTS];
 static id<MTL4ArgumentTable> m4_args[MCSM_M4_SLOTS];
@@ -744,6 +746,7 @@ static BOOL m4_prepare(unsigned slot) {
         MTL4CommandQueueDescriptor *queue_desc = [MTL4CommandQueueDescriptor new];
         queue_desc.label = @"MCSM resource compute";
         m4_queue = [gpu_device newMTL4CommandQueueWithDescriptor:queue_desc error:nil];
+        m4_async_slot = dispatch_semaphore_create(1);
         MTL4ArgumentTableDescriptor *desc = [MTL4ArgumentTableDescriptor new];
         desc.maxBufferBindCount = 5;
         for (unsigned i = 0; i < MCSM_M4_SLOTS; ++i) {
@@ -759,17 +762,14 @@ static BOOL m4_prepare(unsigned slot) {
 
 // Each slot owns its allocator, argument table, and parameter buffer through
 // completion. Keep every Metal allocation live until commit feedback.
-static BOOL m4_dispatch_sync(unsigned slot, id<MTLComputePipelineState> pipeline, const mcsm_m4_dispatch *dispatches,
-                             unsigned count, NSArray<id<MTLBuffer>> *resources,
-                             dm_mcsm_texture_timing *timing, uint64_t *gpu_time_ns) {
-    uint64_t started = timing ? now_ns() : 0;
-    __attribute__((objc_precise_lifetime)) NSArray<id<MTLBuffer>> *retained = resources;
+static BOOL m4_dispatch_submit(unsigned slot, id<MTLComputePipelineState> pipeline, const mcsm_m4_dispatch *dispatches,
+                               unsigned count, NSArray<id<MTLBuffer>> *resources,
+                               void (^complete)(id<MTL4CommitFeedback>)) {
     MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
-    desc.initialCapacity = retained.count;
-    __attribute__((objc_precise_lifetime)) id<MTLResidencySet> residency =
-        [gpu_device newResidencySetWithDescriptor:desc error:nil];
+    desc.initialCapacity = resources.count;
+    id<MTLResidencySet> residency = [gpu_device newResidencySetWithDescriptor:desc error:nil];
     if (!residency) return NO;
-    for (id<MTLBuffer> resource in retained) [residency addAllocation:resource];
+    for (id<MTLBuffer> resource in resources) [residency addAllocation:resource];
     [residency commit];
 
     [m4_allocator[slot] reset];
@@ -789,18 +789,33 @@ static BOOL m4_dispatch_sync(unsigned slot, id<MTLComputePipelineState> pipeline
     }
     [encoder endEncoding];
     [m4_cb[slot] endCommandBuffer];
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        // The command buffer does not retain these allocations for us.
+        __attribute__((objc_precise_lifetime)) NSArray<id<MTLBuffer>> *keep = resources;
+        __attribute__((objc_precise_lifetime)) id<MTLResidencySet> keep_set = residency;
+        (void)keep;
+        (void)keep_set;
+        complete(feedback);
+    }];
+    id<MTL4CommandBuffer> command = m4_cb[slot];
+    [m4_queue commit:&command count:1 options:options];
+    return YES;
+}
+
+static BOOL m4_dispatch_sync(unsigned slot, id<MTLComputePipelineState> pipeline, const mcsm_m4_dispatch *dispatches,
+                             unsigned count, NSArray<id<MTLBuffer>> *resources,
+                             dm_mcsm_texture_timing *timing, uint64_t *gpu_time_ns) {
+    uint64_t started = timing ? now_ns() : 0;
     dispatch_semaphore_t completed = dispatch_semaphore_create(0);
     __block BOOL ok = NO;
     __block uint64_t gpu_ns = 0;
-    MTL4CommitOptions *options = [MTL4CommitOptions new];
-    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+    if (!m4_dispatch_submit(slot, pipeline, dispatches, count, resources, ^(id<MTL4CommitFeedback> feedback) {
         ok = feedback.error == nil;
         double duration = feedback.GPUEndTime - feedback.GPUStartTime;
         if (feedback.GPUStartTime > 0 && duration > 0) gpu_ns = (uint64_t)(duration * 1e9);
         dispatch_semaphore_signal(completed);
-    }];
-    id<MTL4CommandBuffer> command = m4_cb[slot];
-    [m4_queue commit:&command count:1 options:options];
+    })) return NO;
     if (timing) { timing->encode_ns = now_ns() - started; started = now_ns(); }
     dm_thread_native_wait(1);
     dispatch_semaphore_wait(completed, DISPATCH_TIME_FOREVER);
@@ -818,8 +833,8 @@ static BOOL decode4_run(id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer>
                          const struct McsmGpuJob *jobs, uint32_t count, uint64_t *gpu_ns) {
     if (!count || count > MCSM_TEXTURE_PAGES) return NO;
     unsigned slot = MCSM_M4_GATHER_SLOT + 1;
-    while (slot < MCSM_M4_SLOTS && pthread_mutex_trylock(&m4_locks[slot])) ++slot;
-    if (slot == MCSM_M4_SLOTS) return NO;
+    while (slot < MCSM_M4_ASYNC_SLOT && pthread_mutex_trylock(&m4_locks[slot])) ++slot;
+    if (slot == MCSM_M4_ASYNC_SLOT) return NO;
     BOOL ok = NO;
     if (m4_prepare(slot)) {
         _Static_assert(MCSM_TEXTURE_PAGES * sizeof(struct McsmGpuJob) <= MCSM_M4_PARAM_STRIDE * 2,
@@ -837,6 +852,21 @@ static BOOL decode4_run(id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer>
     return ok;
 }
 
+static void gather4_describe(unsigned slot, NSArray<id<MTLBuffer>> *buffers, id<MTLBuffer> result,
+                             const mcsm_gather_part *parts, mcsm_m4_dispatch *dispatches) {
+    uint8_t *parameters = m4_parameters[slot].contents;
+    for (unsigned k = 0; k < buffers.count; ++k) {
+        const uint32_t values[] = {parts[k].src, parts[k].len, parts[k].dst};
+        mcsm_m4_dispatch *job = &dispatches[k];
+        *job = (mcsm_m4_dispatch){{buffers[k].gpuAddress, result.gpuAddress}, parts[k].len, 256};
+        for (unsigned j = 0; j < 3; ++j) {
+            size_t offset = (k*3 + j)*MCSM_M4_PARAM_STRIDE;
+            memcpy(parameters + offset, &values[j], sizeof values[j]);
+            job->addresses[2+j] = m4_parameters[slot].gpuAddress + offset;
+        }
+    }
+}
+
 static void *gather4_run(unsigned layout, const uint8_t *expected, size_t len, dm_mcsm_texture_timing *timing) {
     @autoreleasepool {
         mcsm_gather_part parts[MCSM_PAGE_CACHE];
@@ -851,18 +881,8 @@ static void *gather4_run(unsigned layout, const uint8_t *expected, size_t len, d
         if (timing) timing->result = "gather_encode_failed";
         id<MTLBuffer> result = [gpu_device newBufferWithLength:len options:MTLResourceStorageModeShared];
         if (!result) { pthread_mutex_unlock(&m4_locks[slot]); return NULL; }
-        uint8_t *parameters = m4_parameters[slot].contents;
         mcsm_m4_dispatch dispatches[MCSM_PAGE_CACHE];
-        for (unsigned k = 0; k < buffers.count; ++k) {
-            const uint32_t values[] = {parts[k].src, parts[k].len, parts[k].dst};
-            mcsm_m4_dispatch *job = &dispatches[k];
-            *job = (mcsm_m4_dispatch){{buffers[k].gpuAddress, result.gpuAddress}, parts[k].len, 256};
-            for (unsigned j = 0; j < 3; ++j) {
-                size_t offset = (k*3 + j)*MCSM_M4_PARAM_STRIDE;
-                memcpy(parameters + offset, &values[j], sizeof values[j]);
-                job->addresses[2+j] = m4_parameters[slot].gpuAddress + offset;
-            }
-        }
+        gather4_describe(slot, buffers, result, parts, dispatches);
         BOOL ok = m4_dispatch_sync(slot, gpu_gather, dispatches, (unsigned)buffers.count,
                                    [buffers arrayByAddingObjectsFromArray:@[result,m4_parameters[slot]]], timing, NULL);
         pthread_mutex_unlock(&m4_locks[slot]);
@@ -877,6 +897,69 @@ static void *gather4_run(unsigned layout, const uint8_t *expected, size_t len, d
             LOG("MCSM Metal 4 gather: %s pages=%lu bytes=%zu", texture_layouts[layout].name,
                 (unsigned long)buffers.count, len);
         return output;
+    }
+}
+
+dm_mcsm_async_upload dm_mcsm_torch_gather_async(const uint8_t *expected, size_t len, unsigned width,
+                                                  unsigned height, uint64_t serial) {
+    dm_mcsm_async_upload empty = {0};
+    const char *enabled = getenv("DM_MCSM_ASYNC_GATHER");
+    const char *backend = getenv("DM_MCSM_GATHER_BACKEND");
+    if (!enabled || strcmp(enabled, "1") || !backend || strcmp(backend, "metal4") ||
+        width != 168 || height != 52 || len != 4368 || !expected || dm_mcsm_gather_disabled_reason()) return empty;
+
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(expected, (CC_LONG)len, digest);
+    unsigned layout = 0;
+    for (; layout < sizeof texture_layouts / sizeof texture_layouts[0]; ++layout) {
+        if (single_bc1_layout(layout, width, height) && texture_layouts[layout].bytes == len &&
+            texture_layouts[layout].pages == 1 &&
+            !strcmp(texture_layouts[layout].name, "obj_torchesJungleFortressNight_000") &&
+            !memcmp(digest, texture_layouts[layout].digest, sizeof digest)) break;
+    }
+    if (layout == sizeof texture_layouts / sizeof texture_layouts[0]) return empty;
+
+    @autoreleasepool {
+        mcsm_gather_part parts[MCSM_PAGE_CACHE];
+        NSArray<id<MTLBuffer>> *buffers = gather_collect(layout, expected, len, parts, NULL);
+        const unsigned slot = MCSM_M4_ASYNC_SLOT;
+        if (!buffers || !m4_prepare(slot) || dispatch_semaphore_wait(m4_async_slot, DISPATCH_TIME_NOW)) return empty;
+        id<MTLBuffer> output = [gpu_device newBufferWithLength:len options:MTLResourceStorageModeShared];
+        id<MTLSharedEvent> ready = [gpu_device newSharedEvent];
+        NSData *snapshot = [NSData dataWithBytes:expected length:len];
+        if (!output || !ready || !snapshot) {
+            dispatch_semaphore_signal(m4_async_slot);
+            return empty;
+        }
+        bool force_failure = getenv("DM_MCSM_ASYNC_GATHER_TEST_FAIL") != NULL;
+        mcsm_m4_dispatch dispatches[MCSM_PAGE_CACHE];
+        gather4_describe(slot, buffers, output, parts, dispatches);
+        BOOL submitted = m4_dispatch_submit(slot, gpu_gather, dispatches, (unsigned)buffers.count,
+            [buffers arrayByAddingObjectsFromArray:@[output,m4_parameters[slot]]],
+            ^(id<MTL4CommitFeedback> feedback) {
+#if defined(DM_MCSM_PAGE_CACHE_TEST)
+                if (force_failure) ((uint8_t *)output.contents)[0] ^= 1;
+#endif
+#if defined(DM_MCSM_PAGE_CACHE_TEST)
+                if (test_gather_captured && test_gather_continue) {
+                    dispatch_semaphore_signal(test_gather_captured);
+                    dispatch_semaphore_wait(test_gather_continue, DISPATCH_TIME_FOREVER);
+                }
+#endif
+                void *verified = !feedback.error && !force_failure
+                    ? gather_finish(output, buffers, layout, snapshot.bytes, snapshot.length) : NULL;
+                const char *result = verified ? "gpu_verified" : "cpu_snapshot";
+                if (verified) CFRelease(verified);
+                else memcpy(output.contents, snapshot.bytes, snapshot.length);
+                dispatch_semaphore_signal(m4_async_slot);
+                // The upload queue cannot read the staging buffer until
+                // verification or CPU recovery has published all its bytes.
+                ready.signaledValue = 1;
+                LOG("MCSM async BC1 ready: ser=%llu bytes=%zu result=%s",
+                    (unsigned long long)serial, len, result);
+            });
+        if (!submitted) { dispatch_semaphore_signal(m4_async_slot); return empty; }
+        return (dm_mcsm_async_upload){(void *)CFBridgingRetain(output), (void *)CFBridgingRetain(ready)};
     }
 }
 

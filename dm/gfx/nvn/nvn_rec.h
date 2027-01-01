@@ -84,7 +84,7 @@ static uint64_t ubc_push(void *d, const void *s, size_t n) {
 }
 
 enum {
-    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
+    RO_CB_NEW, RO_CB_BEGIN, RO_CB_END, RO_COMMIT, RO_COMMIT_REAL, RO_COMMIT_UP_READY, RO_SIGNAL, RO_CB_BLOCK, RO_Q_BLOCK,
     RO_RE_BEGIN, RO_CE_BEGIN, RO_END,
     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
@@ -302,13 +302,17 @@ static void rec_exec(uint32_t op, uint32_t nobj, const uint64_t *a) {
             break; }
         rx_commit(1, fb, a[1]);
         break; }
-    case RO_COMMIT_REAL: {   // a whole command buffer, after everything recorded before it; a[2] is the commit site
+    case RO_COMMIT_REAL:
+    case RO_COMMIT_UP_READY: {   // keep the snapshot-copy record's original layout
+        BOOL gated = op == RO_COMMIT_UP_READY;
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         os_unfair_lock_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
+        if (gated) for (id<MTLSharedEvent> event in (NSArray *)rec_id(a[2]))
+            if (event.signaledValue < 1) [g_q4 waitForEvent:event value:1];
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
         rx_mark_locked(); os_unfair_lock_unlock(&g_res_commit_mu);
-        q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
+        q4_commit_slow(elapsed, (const char *)(uintptr_t)a[gated ? 3 : 2]);
         break; }
     case RO_SIGNAL:
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = rec_id(a[0]); g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }   // its command buffer is not committed yet
@@ -707,14 +711,21 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
     q4_commit_slow(elapsed, "rec_commit (main command buffer)");
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
-static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
+static void rec_commit_upload(id cb, MTL4CommitOptions *o, NSArray<id<MTLSharedEvent>> *readiness) {
     if (rec_on() && g_rb_started) {
-        uint64_t *q = rec_putn(RO_COMMIT_REAL, 2, 3);
-        q[0] = rec_obj(o); q[1] = rec_obj(cb); q[2] = (uintptr_t)"encode thread (upload batch)";
+        if (readiness.count) {
+            uint64_t *q = rec_putn(RO_COMMIT_UP_READY, 3, 4);
+            q[0] = rec_obj(o); q[1] = rec_obj(cb); q[2] = rec_obj(readiness); q[3] = (uintptr_t)"encode thread (gated upload batch)";
+        } else {
+            uint64_t *q = rec_putn(RO_COMMIT_REAL, 2, 3);
+            q[0] = rec_obj(o); q[1] = rec_obj(cb); q[2] = (uintptr_t)"encode thread (upload batch)";
+        }
         return;
     }
     id<MTL4CommandBuffer> buffers[] = {cb};
     os_unfair_lock_lock(&g_res_commit_mu);   // as rec_commit's
+    for (id<MTLSharedEvent> event in readiness)
+        if (event.signaledValue < 1) [g_q4 waitForEvent:event value:1];
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
     rx_mark_locked();
     os_unfair_lock_unlock(&g_res_commit_mu);

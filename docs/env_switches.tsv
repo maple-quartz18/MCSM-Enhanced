@@ -146,6 +146,8 @@ DM_MCSM_DIRECT_GPU_TEST_FAIL	test	Unset by default. Set to 1 to reject the finis
 DM_MCSM_GPU_INFLATE	diagnostic	Enabled on the verified first-season build. Set to 0 to disable both the complete-page GPU decoder and the batched texture job.
 DM_MCSM_GPU_INFLATE_TEST_FAIL	test	Unset by default. Set to 1 to simulate GPU decode failure and check CPU recovery.
 DM_MCSM_DEFLATE_BACKEND	player	Set to `metal4` to submit the verified page decoder and container batch through a Metal 4 queue. `classic` or unset uses the classic Metal queue.
+DM_MCSM_ASYNC_GATHER	diagnostic	Set to 1 with the Metal 4 gather backend to test the event-gated upload of the verified Episode 5 torch. Off by default.
+DM_MCSM_ASYNC_GATHER_TEST_FAIL	test	Set to 1 to force the asynchronous torch path to publish its CPU snapshot before signaling the upload event.
 DM_MCSM_GATHER_BACKEND	player	Set to `metal4` to submit the verified single-level BC1 gather through a Metal 4 queue. `classic` or unset uses the classic Metal queue.
 DM_MCSM_GPU_INFLATE_TRACE	diagnostic	Unset by default. Set to 1 to trace verified page identities, output ranges and first texture writes.
 DM_MCSM_GPU_PAGE_DISABLE	diagnostic	Unset by default. Set to 1 to exercise streaming tinfl without the page and texture shortcuts.
