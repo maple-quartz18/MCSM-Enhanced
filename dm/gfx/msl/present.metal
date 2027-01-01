@@ -10,7 +10,7 @@ using namespace metal;
 struct V { float4 p [[position]]; float2 uv; };
 vertex V vs(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = uv; return o; }
 // 16 floats (nvn_mtl.m present_uniforms): the crop's rectangle and its clamped edges in texture coordinates; BT.2446's terms for the peak L_HDR in nits (mtld3d hdr_uniforms:
-// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by, then spare
+// L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); x: the paper white W in nits, which both HDR routes divide by; y: final magnification filter, then spare
 struct Crop { float4 rect; float4 edge; float4 itm; float4 pq; };
 // Minification: texels per pixel the filter widens to at most (smaller pictures alias a little again). A radius-1 tent
 // spans at most 2 * 3 = 6 texels an axis (3 bilinear fetches, 9 in 2D; at most 4 in 2D up to 2:1).
@@ -55,10 +55,40 @@ static float4 sample_row(texture2d<float> t, sampler s, float3 px, float3 wx, fl
 // the crop (edge: its first and last texel centres in uv). Output alpha is forced to 1.0: Switch scan-out ignores swapchain
 // alpha, and a non-opaque CAMetalLayer (DM_MAC_COMPOSITED / mirrored fullscreen) composites against the window backing.
 // Every route samples through it, so the HDR routes filter the window's stored values (sRGB or PQ codes) as fs does
+static float magnify_weight(float x, bool lanczos) {
+    x = abs(x);
+    if (x >= 2.0f) return 0.0f;
+    if (lanczos) {
+        if (x < 1e-5f) return 1.0f;
+        float a = M_PI_F * x;
+        return sin(a) * sin(0.5f * a) / (0.5f * a * a);
+    }
+    return x < 1.0f ? ((1.5f * x - 2.5f) * x) * x + 1.0f
+                    : ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
+}
+static float4 magnify(texture2d<float> t, sampler s, float2 uv, float2 size, constant Crop& c) {
+    float2 p = uv * size - 0.5f, base = floor(p) - 1.0f;
+    float4 wx, wy;
+    bool lanczos = c.pq.y == 2.0f;
+    for (uint i = 0; i < 4; ++i) {
+        wx[i] = magnify_weight(base.x + float(i) - p.x, lanczos);
+        wy[i] = magnify_weight(base.y + float(i) - p.y, lanczos);
+    }
+    float3 sum = 0.0f;
+    for (uint y = 0; y < 4; ++y) {
+        for (uint x = 0; x < 4; ++x) {
+            float2 tap = (base + float2(x, y) + 0.5f) / size;
+            sum += wx[x] * wy[y] * t.sample(s, clamp(tap, c.edge.xy, c.edge.zw), level(0)).rgb;
+        }
+    }
+    return float4(sum / (dot(wx, float4(1.0f)) * dot(wy, float4(1.0f))), 1.0f);
+}
 static float4 src_sample(V in, texture2d<float> t, sampler s, constant Crop& c) {
     float2 uv = in.uv * c.rect.zw + c.rect.xy;
     float2 size = float2(t.get_width(), t.get_height());
     float2 step = abs(float2(dfdx(uv.x), dfdy(uv.y))) * size;   // texels per pixel: uv is linear over the triangle, so the derivatives are exact
+    if (step.x < 1.001 && step.y < 1.001 && c.pq.y != 0.0f &&
+        (step.x < 0.999f || step.y < 0.999f)) return magnify(t, s, uv, size, c);
     if (step.x < 1.001 && step.y < 1.001) return float4(t.sample(s, clamp(uv, c.edge.xy, c.edge.zw)).rgb, 1.0);
     float2 inv_size = 1.0 / size, p = uv * size;
     float2 lo = min(c.edge.xy, c.edge.zw) * size, hi = max(c.edge.xy, c.edge.zw) * size;   // first and last texel centres of the crop, texel units

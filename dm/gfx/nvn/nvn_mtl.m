@@ -45771,7 +45771,7 @@ static int up_mfx_encode(NvShader *cs) {
 }
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture) as present_encode draws it, through MetalFX first where fx_encode takes it
 // (fx: the scaler state to use, nil = bilinear). uvb: the pass's crop constants (one buffer per present allocator, written by the CPU)
-static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
+static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx, int filter) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     int route = present_route(src.pixelFormat, dst.pixelFormat);   // from the window's format: after MetalFX the picture is in the scaler's output format
     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
@@ -45803,6 +45803,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     [g_present_args setTexture:tex.gpuResourceID atIndex:0];
     [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
     present_uniforms(uvb.contents, tex, r, flipped, route);
+    ((float *)uvb.contents)[13] = filter;
     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);
     [en setViewport:vp]; [en setRenderPipelineState:ps];
     [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -45822,7 +45823,7 @@ static int present_offscreen_m4_ex(id<MTLTexture> src, const int crop[4], id<MTL
     fx_state fx = {0};
     res_add(out); res_add(uvb); res_commit();
     [cb beginCommandBufferWithAllocator:al];
-    int kind = present_encode_m4(cb, raw, out, crop, uvb, use_fx ? &fx : NULL);
+    int kind = present_encode_m4(cb, raw, out, crop, uvb, use_fx ? &fx : NULL, 0);
     cb_end(cb, nil);
     if (!kind) { res_remove(out); res_remove(uvb); res_remove(fx.in); res_remove(fx.out); return 0; }
     MTL4CommitOptions *options = [MTL4CommitOptions new];
@@ -46111,7 +46112,17 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     // Temporal snapshots and their generated partners are already reconstructed.
     // For a different drawable size use the ordinary final viewport transform.
     int reconstructed = (serial >> 61) == 1 && (serial & (1ull << 41));
-    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], reconstructed ? NULL : &g_fx_present);
+    int filter = 0;
+    if (reconstructed) {
+        static int selected = -1;
+        if (selected < 0) {
+            const char *value = getenv("DM_PRESENT_FILTER");
+            selected = value && !strcmp(value, "bicubic") ? 1 : value && !strcmp(value, "lanczos2") ? 2 : 0;
+            MLOG("MCSM: final presentation filter %s", selected == 1 ? "Catmull-Rom" : selected == 2 ? "Lanczos 2" : "bilinear");
+        }
+        filter = selected;
+    }
+    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], reconstructed ? NULL : &g_fx_present, filter);
     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
     id<MTL4CommandBuffer> buffers[] = {cb};
     if (!kind) {
